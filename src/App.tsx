@@ -3,9 +3,11 @@ import * as XLSX from 'xlsx';
 import { AlertTriangle, Lock, Printer, Trash2, FileSpreadsheet, Plus, FolderOpen, ChevronLeft, LayoutDashboard, Settings, X, LogOut, CreditCard, Loader2, KeyRound, Globe, Info, Landmark, Building, Unlink, ShieldCheck, ChevronRight, CheckCircle2, Scale, ArrowLeft, BookOpen, FileUp, Wand2, FileDown, Check, Phone, Mail, MapPin, Link2, Car, Wallet, AlertCircle, Zap, XCircle } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Asset, FundAsset, Collateral, SingularizedAsset, FinancialAsset } from './types';
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, updatePassword, sendEmailVerification, GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { collection, query, where, onSnapshot, doc, setDoc, getDoc, deleteDoc, updateDoc } from "firebase/firestore";
+import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, updatePassword, sendEmailVerification, GoogleAuthProvider, signInWithPopup, getAdditionalUserInfo, type User } from "firebase/auth";
+import { collection, query, where, onSnapshot, doc, setDoc, getDoc, getDocsFromServer, deleteDoc, updateDoc, runTransaction } from "firebase/firestore";
 import { auth, db } from './firebase';
+import { BillingPanel, billingRequest, type BillingStatus } from './Billing';
+import { RESEND_DELAY_MS, errorCode, verificationError, remainingSeconds, newProfile } from './emailVerification';
 
 enum OperationType {
   CREATE = 'create',
@@ -322,7 +324,13 @@ const fuzzyMatchStrings = (s1: string, s2: string) => {
 };
 
 export default function App() {
-  const [appMode, setAppMode] = useState<'LANDING' | 'APP'>('LANDING');
+  const returning = useRef(/^\/viva\/(success|failure)\/?$/.test(location.pathname) ? new URL(location.href) : null);
+  const returnOwner = useRef<string | null>(null);
+  const automaticChecks = useRef(0);
+  const [appMode, setAppMode] = useState<'LANDING' | 'APP'>(returning.current ? 'APP' : 'LANDING');
+  useEffect(() => {
+    if (returning.current) history.replaceState(null, '', '/');
+  }, []);
   const [showIntro, setShowIntro] = useState(true);
   const [lang] = useState<'EL'>('EL');
   const t = translations[lang];
@@ -343,6 +351,20 @@ export default function App() {
   const [isFetchingAfm, setIsFetchingAfm] = useState(false);
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false); const [loginError, setLoginError] = useState('');
+  const [verificationMessage, setVerificationMessage] = useState<{ type: 'success' | 'error' | 'info', text: string } | null>(null);
+  const [profileError, setProfileError] = useState<{ uid: string, text: string, basic?: boolean } | null>(null);
+  const afmRequest = useRef(0);
+  const [resendUntil, setResendUntil] = useState(0);
+  const [verificationClock, setVerificationClock] = useState(Date.now());
+  const verificationBusy = useRef(false);
+  const resendAttempts = useRef(new Map<string, number>());
+  const pendingProfile = useRef<{ uid: string, fields: Record<string, unknown> } | null>(null);
+  const resendSeconds = remainingSeconds(resendUntil, verificationClock);
+  useEffect(() => {
+    if (appMode !== 'APP' || authStatus !== 'UNVERIFIED_EMAIL' || !resendSeconds) return;
+    const timer = window.setTimeout(() => setVerificationClock(Date.now()), 1000);
+    return () => window.clearTimeout(timer);
+  }, [appMode, authStatus, resendUntil, verificationClock, resendSeconds]);
   const [currentUser, setCurrentUser] = useState<string | null>(null);
   
   const [userPlan, setUserPlan] = useState<'BASIC' | 'PRO'>('BASIC');
@@ -419,44 +441,79 @@ export default function App() {
   const [listA, setListA] = useState<Asset[]>([]); const [listB, setListB] = useState<FundAsset[]>([]); const [listC, setListC] = useState<Collateral[]>([]); const [listD, setListD] = useState<FinancialAsset[]>([]);
   const [newPassword, setNewPassword] = useState(''); const [confirmPassword, setConfirmPassword] = useState('');
   const [settingsMessage, setSettingsMessage] = useState<{type: 'success' | 'error', text: string} | null>(null);
-  const stripeSubUnsubscribe = useRef<(() => void) | null>(null);
+  const accessRequest = useRef(0);
+  const [billing, setBilling] = useState<BillingStatus | null>(null);
+  const [billingOpen, setBillingOpen] = useState(false);
+  const [billingMessage, setBillingMessage] = useState('');
+  const [hasPriorAccess, setHasPriorAccess] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'SAVED' | 'SAVING' | 'ERROR'>('SAVED');
 
-  const checkUserAccess = async (user: any) => {
+  const checkUserAccess = async (user: User) => {
+    if (auth.currentUser?.uid !== user.uid) return;
+    const generation = ++accessRequest.current;
+    const current = () => generation === accessRequest.current && auth.currentUser?.uid === user.uid;
     setCurrentUser(user.email);
-    if (!user.emailVerified && user.email !== 'info@bizboost.gr' && user.email !== 'gdion77@gmail.com') { setAuthStatus('UNVERIFIED_EMAIL'); return; }
-    if (user.email === 'info@bizboost.gr' || user.email === 'gdion77@gmail.com') { setAuthStatus('AUTHORIZED'); setUserPlan('PRO'); return; }
-    
-    // 1. Check Admin collection first
-    try {
-      const adminDoc = await getDoc(doc(db, 'Admin', user.uid));
-      if (adminDoc.exists() && adminDoc.data().status === 'active') {
-        setAuthStatus('AUTHORIZED');
-        setUserPlan('PRO');
-        return; // Bypass Stripe check
+    if (!user.emailVerified) { setAuthStatus('UNVERIFIED_EMAIL'); return; }
+    let prior: 'BASIC' | 'PRO' | null = null;
+    if (user.email === 'info@bizboost.gr' || user.email === 'gdion77@gmail.com') {
+      prior = 'PRO';
+    } else {
+      try {
+        const admin = await getDoc(doc(db, 'Admin', user.uid));
+        if (!current()) return;
+        if (admin.data()?.status === 'active') prior = 'PRO';
+      } catch { /* The server separately checks existing access before issuing any order. */ }
+      if (!prior && current()) {
+        try {
+          const previous = await getDocsFromServer(query(collection(db, 'customers', user.uid, 'subscriptions'),
+            where('status', 'in', ['tracking', 'active', 'trialing'])));
+          if (!previous.empty) prior = String(previous.docs[0].data().role).toLowerCase() === 'pro' ? 'PRO' : 'BASIC';
+        } catch { /* A missing legacy collection cannot establish payment. */ }
       }
-    } catch (e) {
-      console.log("Admin check err", e);
     }
-
-    // 2. Proceed to Stripe check if not admin
-    const subRef = collection(db, 'customers', user.uid, 'subscriptions');
-    const q = query(subRef, where('status', 'in', ['tracking', 'active', 'trialing']));
-    
-    if (stripeSubUnsubscribe.current) {
-      stripeSubUnsubscribe.current();
+    if (!current()) return;
+    if (returnOwner.current && returnOwner.current !== user.uid) returning.current = null;
+    const callback = returning.current;
+    if (callback) returnOwner.current = user.uid;
+    let message = '';
+    let status: BillingStatus | null = null;
+    if (callback) {
+      const orderCode = callback.searchParams.get('s');
+      const transactionId = callback.searchParams.get('t');
+      if (callback.pathname.startsWith('/viva/success') && transactionId && orderCode) {
+        try {
+          status = await billingRequest(user, { action: 'confirm', orderCode, transactionId });
+        } catch { /* The webhook may still complete independently. */ }
+      }
+      if (!current()) return;
     }
-    
-    stripeSubUnsubscribe.current = onSnapshot(q, (snapshot) => {
-      if (!snapshot.empty) {
-        setAuthStatus('AUTHORIZED');
-        const subData = snapshot.docs[0].data();
-        setUserPlan((subData.role || 'basic').toLowerCase() === 'pro' ? 'PRO' : 'BASIC');
-      } else { setAuthStatus('PAYWALL'); }
-    });
+    if (!status) {
+      try { status = await billingRequest(user, { action: 'status' }); }
+      catch { /* Show an explicit retry and never infer payment from a URL. */ }
+    }
+    if (!current() || !user.emailVerified) return;
+    if (callback) {
+      // A success redirect can precede the provider's final confirmation.
+      const awaiting = !status?.active && !status?.review && callback.pathname.startsWith('/viva/success') &&
+        /^\d{16}$/.test(callback.searchParams.get('s') ?? '') &&
+        /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(callback.searchParams.get('t') ?? '');
+      if (!awaiting || status?.environment === 'off') returning.current = null;
+      if (returning.current && status) status = { ...status, pending: true, canCheckout: false };
+      message = status?.active
+        ? (status.environment === 'demo' ? 'Η δοκιμαστική συνδρομή είναι ενεργή.' : 'Η συνδρομή είναι ενεργή.')
+        : 'Η πληρωμή δεν έχει επιβεβαιωθεί. Αν έγινε χρέωση, ελέγξτε ξανά τη συνδρομή σας πριν επιχειρήσετε νέα πληρωμή.';
+      setBillingOpen(!!status?.active);
+    }
+    setBillingMessage(message);
+    setBilling(status);
+    setHasPriorAccess(!!prior);
+    const paid = status?.environment === 'live' && status.active ? status.plan : null;
+    setUserPlan(prior ?? paid ?? 'BASIC');
+    setAuthStatus(prior || paid ? 'AUTHORIZED' : 'PAYWALL');
     try {
       const usageDocRef = doc(db, 'user_usage', user.uid);
       const usageSnap = await getDoc(usageDocRef);
+      if (!current()) return;
       const currentMonthStr = new Date().toISOString().slice(0, 7); 
       if (usageSnap.exists() && usageSnap.data().month === currentMonthStr) { setUsageCount(usageSnap.data().count || 0); } else { setUsageCount(0); }
     } catch (e) { console.log("Usage tracking err."); }
@@ -465,19 +522,55 @@ export default function App() {
   useEffect(() => {
     if (appMode === 'LANDING') return; 
     const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
+      accessRequest.current++;
+      automaticChecks.current = 0;
+      if (!user && returnOwner.current) {
+        returning.current = null;
+        returnOwner.current = null;
+      }
+      setBilling(null);
+      setHasPriorAccess(false);
+      setBillingMessage('');
+      setBillingOpen(false);
       if (user) {
+        setAuthStatus('INITIALIZING');
         await checkUserAccess(user);
-      } else { setCurrentUser(null); setAuthStatus('LOGIN'); }
+      } else {
+        pendingProfile.current = null;
+        setCurrentUser(null);
+        setAuthStatus('LOGIN');
+        setVerificationMessage(null);
+        setProfileError(null);
+        setResendUntil(0);
+      }
     });
-    return () => unsubscribeAuth();
+    return () => {
+      unsubscribeAuth();
+      accessRequest.current++;
+    };
   }, [appMode]);
 
+  const refreshBilling = () => {
+    const user = auth.currentUser;
+    if (user?.emailVerified) void checkUserAccess(user);
+  };
   useEffect(() => {
-    if (authStatus === 'PAYWALL' && appMode === 'APP') {
-      const script = document.createElement('script'); script.src = "https://js.stripe.com/v3/pricing-table.js"; script.async = true;
-      document.body.appendChild(script); return () => { if (document.body.contains(script)) document.body.removeChild(script); };
+    if (appMode !== 'APP' || !billing) return;
+    if (!billing.active && !billing.review && (billing.pending || billing.autoRenew)) {
+      // Retry verification only. The scheduled job can be several minutes away.
+      if (automaticChecks.current >= 14) return;
+      const timer = window.setTimeout(() => {
+        automaticChecks.current++;
+        refreshBilling();
+      }, automaticChecks.current < 2 ? 5000 : 30000);
+      return () => window.clearTimeout(timer);
     }
-  }, [authStatus, appMode]);
+    automaticChecks.current = 0;
+    if (!billing.active || !billing.until) return;
+    // Browser timers cannot safely represent an entire calendar month.
+    const timer = window.setTimeout(refreshBilling, Math.min(24 * 3600_000, Math.max(1000, billing.until - Date.now() + 1000)));
+    return () => window.clearTimeout(timer);
+  }, [billing, appMode]);
 
   useEffect(() => {
     if (authStatus === 'AUTHORIZED' && auth.currentUser) {
@@ -537,14 +630,16 @@ export default function App() {
 
   const handleAfmChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value.replace(/\D/g, '');
+    const request = ++afmRequest.current;
     setRegisterAfm(val);
+    setIsFetchingAfm(false);
     
     if (requireInvoice && val.length === 9) {
       setIsFetchingAfm(true);
       try {
         const response = await fetch(`/api/aade/afm/${val}`);
         const data = await response.json();
-        
+        if (request !== afmRequest.current) return;
         if (response.ok) {
           setRegisterOfficeName(data.name || '');
           setRegisterAddress(data.address || '');
@@ -555,69 +650,207 @@ export default function App() {
           alert(`Σφάλμα ΑΑΔΕ: ${data.error}`);
         }
       } catch (err) {
+        if (request !== afmRequest.current) return;
         console.error('Error fetching AFM:', err);
         alert('Αποτυχία σύνδεσης με τον διακομιστή.');
       } finally {
-        setIsFetchingAfm(false);
+        if (request === afmRequest.current) setIsFetchingAfm(false);
       }
+    }
+  };
+
+  const clearRegistrationForm = () => {
+    // Ignore any late lookup from the previous registration.
+    afmRequest.current++;
+    setIsFetchingAfm(false);
+    setLoginPassword('');
+    setRegisterConfirmPassword('');
+    setRegisterFullName('');
+    setRegisterOfficeName('');
+    setRegisterProfession('');
+    setRegisterPhone('');
+    setRegisterAfm('');
+    setRequireInvoice(false);
+    setRegisterAddress('');
+    setRegisterDoy('');
+    setAcceptTerms(false);
+    setIsLoginMode(true);
+  };
+
+  const ensureUserProfile = async (user: User, fields: Record<string, unknown> = {}) => {
+    if (!user.email) throw new Error('Missing authenticated email');
+    const userRef = doc(db, 'users', user.uid);
+    const email = user.email;
+    await runTransaction(db, async transaction => {
+      const existing = await transaction.get(userRef);
+      if (!existing.exists()) {
+        transaction.set(userRef, newProfile(email, user.metadata.creationTime
+          ? new Date(user.metadata.creationTime).toISOString()
+          : new Date().toISOString(), fields));
+      }
+    });
+  };
+
+  // Existing accounts opt in to creating a missing profile. Never
+  // infer a missing document from a failed read, or overwrite an existing one.
+  const checkExistingProfile = async (user: User) => {
+    try {
+      const snapshot = await getDoc(doc(db, 'users', user.uid));
+      if (auth.currentUser?.uid === user.uid && !snapshot.exists()) {
+        setProfileError({ uid: user.uid, basic: true, text: 'Δεν βρέθηκε προφίλ. Μπορείτε να δημιουργήσετε βασικό προφίλ με τα στοιχεία του λογαριασμού σας.' });
+      }
+    } catch (error) {
+      const code = errorCode(error);
+      console.warn('ExoMatch profile lookup failed:', code);
+      if (auth.currentUser?.uid === user.uid) {
+        setProfileError({ uid: user.uid, basic: true, text: 'Δεν ήταν δυνατός ο έλεγχος του προφίλ (' + code + '). Μπορείτε να επαναλάβετε τον έλεγχο και να δημιουργήσετε βασικό προφίλ αν λείπει.' });
+      }
+    }
+  };
+
+  const recoverProfile = async (user: User) => {
+    if (auth.currentUser?.uid !== user.uid) return;
+    const pending = pendingProfile.current;
+    try {
+      await ensureUserProfile(user, pending?.uid === user.uid ? pending.fields : {
+        fullName: user.displayName || '', officeName: ''
+      });
+      if (auth.currentUser?.uid === user.uid) {
+        setProfileError(null);
+        if (pendingProfile.current?.uid === user.uid) pendingProfile.current = null;
+      }
+    } catch (error) {
+      const code = errorCode(error);
+      console.warn('ExoMatch profile creation failed:', code);
+      if (auth.currentUser?.uid === user.uid) {
+        setProfileError({ uid: user.uid, text: 'Δεν ολοκληρώθηκε η αποθήκευση του προφίλ (' + code + '). Δοκιμάστε ξανά ή επικοινωνήστε με την υποστήριξη.' });
+      }
+    }
+  };
+
+  const handleProfileRetry = async () => {
+    const user = auth.currentUser;
+    if (!user || user.uid !== profileError?.uid || verificationBusy.current) return;
+    verificationBusy.current = true;
+    setIsLoggingIn(true);
+    try {
+      await recoverProfile(user);
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
+  };
+
+  const requestVerification = async (user: User) => {
+    if (auth.currentUser?.uid !== user.uid || user.emailVerified) return;
+    const now = Date.now();
+    const until = resendAttempts.current.get(user.uid) || 0;
+    if (now < until) {
+      setResendUntil(until);
+      setVerificationClock(now);
+      return;
+    }
+    const next = now + RESEND_DELAY_MS;
+    resendAttempts.current.set(user.uid, next);
+    setResendUntil(next);
+    setVerificationClock(now);
+    setVerificationMessage({ type: 'info', text: 'Αποστολή αιτήματος στο Firebase…' });
+    try {
+      auth.languageCode = 'el';
+      await sendEmailVerification(user);
+      if (auth.currentUser?.uid === user.uid) {
+        setVerificationMessage({ type: 'success', text: 'Το Firebase αποδέχθηκε το αίτημα αποστολής. Ελέγξτε τα εισερχόμενα και την ανεπιθύμητη αλληλογραφία. Η παράδοση δεν είναι ακόμη επιβεβαιωμένη.' });
+      }
+    } catch (error) {
+      console.warn('ExoMatch verification request failed:', errorCode(error));
+      if (auth.currentUser?.uid === user.uid) setVerificationMessage({ type: 'error', text: verificationError(error) });
     }
   };
 
   const handleAuthAction = async (e: React.FormEvent) => {
     e.preventDefault(); setLoginError('');
+    if (verificationBusy.current) return;
     if (!isLoginMode && !acceptTerms) { setLoginError('Αποδεχτείτε τους Όρους Χρήσης.'); return; }
     if (!isLoginMode && loginPassword !== registerConfirmPassword) { setLoginError('Οι κωδικοί δεν ταιριάζουν.'); return; }
-    setIsLoggingIn(true); 
+    verificationBusy.current = true;
+    setIsLoggingIn(true);
+    setVerificationMessage(null);
+    setProfileError(null);
     try {
-      if (isLoginMode) { await signInWithEmailAndPassword(auth, loginEmail, loginPassword); } 
-      else {
-        const userCredential = await createUserWithEmailAndPassword(auth, loginEmail, loginPassword);
-        await sendEmailVerification(userCredential.user);
-        await setDoc(doc(db, 'users', userCredential.user.uid), { 
-          fullName: registerFullName, 
-          officeName: registerOfficeName, 
-          profession: registerProfession,
-          phone: registerPhone,
-          afm: registerAfm,
-          requireInvoice,
-          address: registerAddress,
-          doy: registerDoy,
-          email: loginEmail, 
-          createdAt: new Date().toISOString() 
-        });
+      if (isLoginMode) {
+        const { user } = await signInWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
+        setResendUntil(resendAttempts.current.get(user.uid) || 0);
+        setVerificationClock(Date.now());
+        clearRegistrationForm();
+        void checkExistingProfile(user);
+      } else {
+        const { user } = await createUserWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
+        pendingProfile.current = { uid: user.uid, fields: {
+          fullName: registerFullName, officeName: registerOfficeName,
+          profession: registerProfession, phone: registerPhone, afm: registerAfm,
+          requireInvoice, address: registerAddress, doy: registerDoy
+        }};
+        clearRegistrationForm();
+        // A failure in either operation must not suppress the other.
+        await Promise.all([recoverProfile(user), requestVerification(user)]);
       }
-    } catch (error: any) { 
-      console.error(error);
-      if (error.code === 'auth/email-already-in-use') {
-        setLoginError('Αυτό το email χρησιμοποιείται ήδη. Παρακαλώ κάντε Είσοδο.');
-      } else if (error.code === 'auth/invalid-credential' || error.code === 'auth/wrong-password' || error.code === 'auth/user-not-found') {
+    } catch (error) {
+      const code = errorCode(error);
+      console.warn('ExoMatch authentication failed:', code);
+      if (code === 'auth/email-already-in-use') {
+        setLoginError('Ο λογαριασμός υπάρχει ήδη. Κάντε είσοδο και επιλέξτε επαναποστολή επιβεβαίωσης.');
+      } else if (['auth/invalid-credential', 'auth/wrong-password', 'auth/user-not-found'].includes(code)) {
         setLoginError('Λάθος email ή κωδικός πρόσβασης.');
-      } else if (error.code === 'auth/weak-password') {
+      } else if (code === 'auth/weak-password') {
         setLoginError('Ο κωδικός πρέπει να έχει τουλάχιστον 6 χαρακτήρες.');
       } else {
-        setLoginError('Σφάλμα σύνδεσης. Ελέγξτε τα στοιχεία σας.'); 
+        setLoginError('Δεν ολοκληρώθηκε η σύνδεση/εγγραφή (' + code + ').');
       }
-    } finally { setIsLoggingIn(false); }
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
+  };
+
+  const handleResendVerification = async () => {
+    const user = auth.currentUser;
+    if (!user || verificationBusy.current || Date.now() < (resendAttempts.current.get(user.uid) || 0)) return;
+    verificationBusy.current = true;
+    setIsLoggingIn(true);
+    try {
+      await user.reload();
+      if (auth.currentUser?.uid !== user.uid) return;
+      if (user.emailVerified) {
+        await user.getIdToken(true);
+        if (pendingProfile.current?.uid === user.uid) await recoverProfile(user);
+        if (auth.currentUser?.uid === user.uid) await checkUserAccess(user);
+      } else {
+        await requestVerification(user);
+      }
+    } catch (error) {
+      console.warn('ExoMatch verification check failed:', errorCode(error));
+      if (auth.currentUser?.uid === user.uid) setVerificationMessage({ type: 'error', text: verificationError(error) });
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
   };
 
   const handleOAuthLogin = async () => {
+    if (verificationBusy.current) return;
+    verificationBusy.current = true;
+    setIsLoggingIn(true);
     setLoginError('');
+    setVerificationMessage(null);
+    setProfileError(null);
     try {
-      const provider = new GoogleAuthProvider();
-      const result = await signInWithPopup(auth, provider);
-      const userRef = doc(db, 'users', result.user.uid);
-      const userSnap = await getDoc(userRef);
-      if (!userSnap.exists()) {
-        await setDoc(userRef, { fullName: result.user.displayName || '', officeName: '', email: result.user.email, createdAt: new Date().toISOString() });
+      const result = await signInWithPopup(auth, new GoogleAuthProvider());
+      clearRegistrationForm();
+      if (getAdditionalUserInfo(result)?.isNewUser) {
+        await recoverProfile(result.user);
+      } else {
+        void checkExistingProfile(result.user);
       }
-    } catch (error: any) { 
-      console.error(error);
-      if (error.code === 'auth/cancelled-popup-request' || error.code === 'auth/popup-closed-by-user') {
+    } catch (error) {
+      const code = errorCode(error);
+      console.warn('ExoMatch Google sign in failed:', code);
+      if (code === 'auth/cancelled-popup-request' || code === 'auth/popup-closed-by-user') {
         setLoginError('Η διαδικασία σύνδεσης ακυρώθηκε από τον χρήστη.');
       } else {
-        setLoginError(`Σφάλμα σύνδεσης: ${error.message || 'Αποτυχία'}`); 
+        setLoginError('Δεν ολοκληρώθηκε η σύνδεση με Google (' + code + ').');
       }
-    }
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
   };
 
   const calculatePasswordStrength = (password: string) => {
@@ -633,23 +866,38 @@ export default function App() {
   const strengthLabels = ['Πολύ Αδύναμος', 'Αδύναμος', 'Μέτριος', 'Ισχυρός', 'Πολύ Ισχυρός'];
   const strengthColors = ['bg-rose-500', 'bg-orange-500', 'bg-amber-400', 'bg-teal-500', 'bg-emerald-500'];
 
-  const handleLogout = async () => { await signOut(auth); setLoginEmail(''); setLoginPassword(''); setCurrentView('DASHBOARD'); setAppMode('LANDING'); };
+  const handleLogout = async () => {
+    if (verificationBusy.current) return;
+    await signOut(auth);
+    pendingProfile.current = null;
+    clearRegistrationForm();
+    setVerificationMessage(null);
+    setProfileError(null);
+    setResendUntil(0);
+    setLoginEmail('');
+    setLoginError('');
+    setCurrentView('DASHBOARD');
+    setAppMode('LANDING');
+  };
   const handleCheckVerification = async () => {
+    const user = auth.currentUser;
+    if (!user || verificationBusy.current) return;
+    verificationBusy.current = true;
     setIsLoggingIn(true);
     try {
-      if (auth.currentUser) {
-        await auth.currentUser.reload();
-        if (auth.currentUser.emailVerified) {
-          await checkUserAccess(auth.currentUser);
-        } else {
-          alert('Το email δεν έχει επιβεβαιωθεί ακόμα. Παρακαλώ ελέγξτε τα εισερχόμενά σας.');
-        }
+      await user.reload();
+      if (auth.currentUser?.uid !== user.uid) return;
+      if (user.emailVerified) {
+        await user.getIdToken(true);
+        if (pendingProfile.current?.uid === user.uid) await recoverProfile(user);
+        if (auth.currentUser?.uid === user.uid) await checkUserAccess(user);
+      } else {
+        setVerificationMessage({ type: 'info', text: 'Το email δεν έχει επιβεβαιωθεί ακόμη. Ελέγξτε και την ανεπιθύμητη αλληλογραφία ή ζητήστε επαναποστολή.' });
       }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setIsLoggingIn(false);
-    }
+    } catch (error) {
+      console.warn('ExoMatch verification check failed:', errorCode(error));
+      if (auth.currentUser?.uid === user.uid) setVerificationMessage({ type: 'error', text: verificationError(error) });
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
   };
   const handleResetPassword = async (e: React.FormEvent) => { e.preventDefault(); setIsResetting(true); setResetMessage(null); try { await sendPasswordResetEmail(auth, resetEmail); setResetMessage({ type: 'success', text: 'Ελέγξτε τα εισερχόμενά σας!' }); setResetEmail(''); } catch (error: any) { setResetMessage({ type: 'error', text: 'Σφάλμα.' }); } finally { setIsResetting(false); } };
   const handleChangePassword = async (e: React.FormEvent) => { e.preventDefault(); setSettingsMessage(null); if (newPassword !== confirmPassword) { setSettingsMessage({ type: 'error', text: 'Οι κωδικοί δεν ταιριάζουν.' }); return; } try { if (auth.currentUser) { await updatePassword(auth.currentUser, newPassword); setSettingsMessage({ type: 'success', text: 'Ο κωδικός σας άλλαξε!' }); setNewPassword(''); setConfirmPassword(''); } } catch (error: any) { setSettingsMessage({ type: 'error', text: 'Σφάλμα.' }); } };
@@ -2065,6 +2313,24 @@ export default function App() {
     ); 
   }
 
+  const billingPanel = auth.currentUser?.emailVerified && (
+    <BillingPanel user={auth.currentUser} status={billing} legacy={hasPriorAccess}
+      returnMessage={billingMessage} retry={refreshBilling} openPolicy={setLegalModal}
+      onChange={next => { accessRequest.current++; setBilling(next); setBillingMessage(''); }} />
+  );
+
+  const profileWarning = profileError && auth.currentUser?.uid === profileError.uid && (
+    <div role="alert" className="relative z-10 rounded-xl bg-amber-50 p-4 text-sm text-amber-950 text-center print:hidden">
+      <p>{profileError.text}</p>
+      <button type="button" className="mt-2 font-bold underline disabled:opacity-50" onClick={handleProfileRetry} disabled={isLoggingIn}>
+        {profileError.basic ? 'Έλεγχος και δημιουργία προφίλ αν λείπει' : 'Επανάληψη αποθήκευσης προφίλ'}
+      </button>
+      {authStatus !== 'UNVERIFIED_EMAIL' && (
+        <button type="button" className="ml-3 text-xs underline" onClick={() => setProfileError(null)}>Κλείσιμο</button>
+      )}
+    </div>
+  );
+
   // Comparison Section Icons
   const ComparisonIcon = ({ type }: { type: 'manual' | 'exomatch' }) => (
     <div className={`w-12 h-12 rounded-2xl flex items-center justify-center mb-6 ${type === 'manual' ? 'bg-rose-500/10 text-rose-500' : 'bg-teal/10 text-teal'}`}>
@@ -2077,11 +2343,11 @@ export default function App() {
       {showIntro && <MotionIntro onComplete={() => setShowIntro(false)} />}
       {/* 1. MODALS ΝΟΜΙΚΩΝ ΚΕΙΜΕΝΩΝ */}
       {legalModal !== 'NONE' && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+        <div role="dialog" aria-modal="true" aria-labelledby="policy-title" className="fixed inset-0 z-[150] flex items-center justify-center p-4">
            <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-md" onClick={() => setLegalModal('NONE')} />
            <div className="glass-card-light rounded-[2.5rem] shadow-2xl w-full max-w-3xl relative z-10 overflow-hidden border border-slate-200 flex flex-col max-h-[85vh] glow-teal">
               <div className="flex justify-between items-center p-8 border-b border-slate-200 bg-slate-50">
-                 <h3 className="font-sans font-bold text-2xl text-slate-900 flex items-center gap-3">
+                 <h3 id="policy-title" className="font-sans font-bold text-2xl text-slate-900 flex items-center gap-3">
                     <ShieldCheck className="text-teal w-8 h-8"/>
                     {legalModal === 'TOS' && "Όροι Χρήσης"}
                     {legalModal === 'PRIVACY' && "Πολιτική Απορρήτου"}
@@ -2093,17 +2359,25 @@ export default function App() {
                  {legalModal === 'TOS' && (
                    <>
                      <p>Η πλατφόρμα <strong className="text-slate-900">ExoMatch PRO</strong> παρέχεται ως εργαλείο λογισμικού (SaaS) για την υποβοήθηση επαγγελματιών στη διαδικασία του Εξωδικαστικού Μηχανισμού.</p>
-                     <p>Η εφαρμογή λειτουργεί αποκλειστικά ως <span className="text-teal font-bold uppercase tracking-widest text-[10px]">Local Processing</span> εργαλείο στον περιηγητή σας. Ο χρήστης παραμένει ο αποκλειστικός <strong className="text-slate-900">'Υπεύθυνος Επεξεργασίας' (Data Controller)</strong>.</p>
+                     <p>Η ανάλυση γίνεται στον περιηγητή σας. Τα στοιχεία των φακέλων αποθηκεύονται στο Cloud Firestore για να μπορείτε να τους ανοίξετε ξανά. Ο χρήστης παραμένει ο αποκλειστικός <strong className="text-slate-900">'Υπεύθυνος Επεξεργασίας' (Data Controller)</strong>.</p>
                      <p>Το ExoMatch PRO δεν φέρει καμία ευθύνη για την ορθότητα των αποτελεσμάτων, τα οποία ο επαγγελματίας οφείλει να ελέγχει πριν την υποβολή.</p>
+                     <h4 className="text-base font-bold text-slate-900">Συνδρομή και ενεργοποίηση</h4>
+                     <p>Η υπηρεσία παρέχεται ηλεκτρονικά. Η πρόσβαση ενεργοποιείται στον λογαριασμό σας μόλις το ExoMatch επιβεβαιώσει την πληρωμή με τη Viva.com. Δεν αποστέλλεται φυσικό προϊόν. Αν η κάρτα σας έχει χρεωθεί αλλά δεν έχετε πρόσβαση, επικοινωνήστε μαζί μας πριν επαναλάβετε την πληρωμή.</p>
+                     <p>Το Basic κοστίζει 19,90 € για έως 5 νέες υποθέσεις ανά ημερολογιακό μήνα. Το Pro κοστίζει 39,90 € για απεριόριστες υποθέσεις. Οι τιμές είναι μηνιαίες και περιλαμβάνουν ΦΠΑ. Το παραστατικό εκδίδεται από την επιχείρηση.</p>
+                     <p>Με τη ρητή συγκατάθεσή σας και εφόσον το υποστηρίζει η κάρτα σας, η Viva.com χρεώνει αυτόματα το ποσό του πλάνου κάθε μήνα. Η ημερομηνία υπολογίζεται με βάση την ενεργοποίηση σε ώρα UTC. Αν η αντίστοιχη ημέρα δεν υπάρχει σε κάποιον μήνα, η χρέωση προγραμματίζεται για την τελευταία ημέρα του.</p>
+                     <h4 className="text-base font-bold text-slate-900">Ακύρωση και επιστροφές</h4>
+                     <p>Πριν από την επόμενη χρέωση επιλέξτε «Συνδρομή» και «Διακοπή αυτόματης ανανέωσης» και επιβεβαιώστε την επιλογή σας. Η διακοπή αποτρέπει τις επόμενες χρεώσεις. Τυχόν χρέωση που έχει ήδη ξεκινήσει μπορεί να ολοκληρωθεί. Η πρόσβαση διατηρείται μέχρι τη λήξη της πληρωμένης περιόδου.</p>
+                     <p>Για το υπόλοιπο της τρέχουσας μηνιαίας περιόδου δεν γίνεται αναλογική επιστροφή. Εξαιρούνται οι εσφαλμένες χρεώσεις και οι επιστροφές που προβλέπει υποχρεωτικά η νομοθεσία. Τυχόν υποχρεωτικά δικαιώματά σας διατηρούνται.</p>
+                     <p>Για υποστήριξη ή αίτημα επιστροφής γράψτε στο <a className="font-bold underline" href="mailto:info@bizboost.gr">info@bizboost.gr</a> αναφέροντας την ημερομηνία και το ποσό της συναλλαγής. Μην στείλετε στοιχεία κάρτας ή κωδικούς.</p>
                    </>
                  )}
                  {legalModal === 'PRIVACY' && (
                    <>
-                     <p>Στο ExoMatch PRO σεβόμαστε απόλυτα την ιδιωτικότητα. Συλλέγουμε μόνο τα απαραίτητα στοιχεία για τη λειτουργία του λογαριασμού σας (Email και Κρυπτογραφημένο Password).</p>
-                     <p>Οι πληρωμές διεκπεραιώνονται μέσω <strong className="text-slate-900">Stripe</strong>. Δεν αποθηκεύουμε στοιχεία καρτών.</p>
+                     <p>Η σύνδεση και η επιβεβαίωση του email γίνονται μέσω Firebase Authentication. Στο Cloud Firestore αποθηκεύουμε τα στοιχεία προφίλ και επικοινωνίας που δηλώνετε, τα στοιχεία τιμολόγησης εφόσον ζητήσετε τιμολόγιο και τον αριθμό νέων υποθέσεων ανά μήνα.</p>
+                     <p>Οι πληρωμές διεκπεραιώνονται μέσω <strong className="text-slate-900">Viva.com</strong>. Συμπληρώνετε τα στοιχεία της κάρτας μόνο στη σελίδα της Viva.com. Το ExoMatch δεν αποθηκεύει στοιχεία καρτών. Για την ενεργοποίηση, την ανανέωση και τη διακοπή της συνδρομής καταγράφουμε το πλάνο, το ποσό, τη συναίνεση, τις ημερομηνίες, την κατάσταση και τους κωδικούς συναλλαγών που συνδέονται με τον λογαριασμό σας.</p>
                      <div className="p-6 rounded-2xl bg-teal/5 border border-teal/20 text-teal">
-                        <p className="font-bold uppercase tracking-widest text-[10px] mb-2">Σημαντικη Ενημερωση:</p>
-                        Τα αρχεία και τα δεδομένα οφειλετών επεξεργάζονται <strong className="text-slate-900">τοπικά</strong>. Το ExoMatch PRO <strong className="text-slate-900">ΔΕΝ</strong> αποθηκεύει και <strong className="text-slate-900">ΔΕΝ</strong> έχει πρόσβαση σε κανένα αρχείο πελάτη σας.
+                        <p className="font-bold uppercase tracking-widest text-[10px] mb-2">Στοιχεία φακέλων</p>
+                        Η ανάλυση των αρχείων Excel γίνεται στον περιηγητή σας. Το ExoMatch αποθηκεύει στο Cloud Firestore τα στοιχεία του φακέλου, όπως ονοματεπώνυμο, ΑΦΜ και αριθμό αίτησης εφόσον τα εισαγάγετε, καθώς και τις εγγραφές από τα αρχεία και τις αντιστοιχίσεις σας. Η εφαρμογή δεν στέλνει αυτά τα δεδομένα στη Viva.com για την πληρωμή.
                      </div>
                    </>
                  )}
@@ -2112,9 +2386,9 @@ export default function App() {
                      <p>Με τη χρήση της εφαρμογής, συνάπτεται αυτόματα η παρούσα <strong className="text-slate-900">Σύμβαση Επεξεργασίας Δεδομένων</strong>.</p>
                      <p>Το ExoMatch PRO ενεργεί ως <strong className="text-slate-900">'Εκτελών την Επεξεργασία' (Data Processor)</strong>.</p>
                      <ul className="space-y-3 mt-4">
-                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Δεν διατηρούμε αντίγραφα ασφαλείας των αρχείων σας.</li>
-                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Τα δεδομένα ζουν προσωρινά στη μνήμη του Browser (localStorage).</li>
-                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Με τον 'Καθαρισμό Δεδομένων', τα πάντα διαγράφονται οριστικά.</li>
+                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Τα στοιχεία των φακέλων και οι αλλαγές σας αποθηκεύονται στο Cloud Firestore.</li>
+                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Ο περιηγητής θυμάται την προτίμηση προβολής και τον κωδικό του ενεργού φακέλου.</li>
+                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Για να διαγράψετε έναν φάκελο χρησιμοποιήστε τη διαγραφή φακέλου στον πίνακα ελέγχου. Ο καθαρισμός δεδομένων μέσα στον φάκελο δεν τον διαγράφει.</li>
                      </ul>
                    </>
                  )}
@@ -2263,7 +2537,7 @@ export default function App() {
                       "Μηδενικό περιθώριο λάθους με έξυπνο αλγόριθμο.",
                       "Άμεσος υπολογισμός αξιών με ένα κλικ.",
                       "Επαγγελματικά PDF έτοιμα για υποβολή.",
-                      "Πλήρης ασφάλεια δεδομένων (Privacy by Design)."
+                      "Πρόσβαση στους φακέλους με επιβεβαιωμένο λογαριασμό."
                     ].map((item, i) => (
                       <li key={i} className="flex items-start gap-3 text-slate-300">
                         <CheckCircle2 className="w-5 h-5 text-teal shrink-0 mt-0.5" />
@@ -2399,19 +2673,19 @@ export default function App() {
             <div className="max-w-6xl mx-auto px-6">
               <div className="text-center mb-16">
                 <h2 className="text-4xl md:text-5xl font-sans font-bold text-slate-900 mb-4">ΕΠΙΛΕΞΤΕ ΤΟ ΠΛΑΝΟ ΠΟΥ ΣΑΣ ΤΑΙΡΙΑΖΕΙ</h2>
-                <p className="text-slate-600 font-medium text-lg">Ξεκινήστε σήμερα και κερδίστε εκατοντάδες χαμένες εργατοώρες.</p>
+                <p className="text-slate-600 font-medium text-lg">Οι τιμές περιλαμβάνουν ΦΠΑ. Η μηνιαία ανανέωση γίνεται με τη συγκατάθεσή σας.</p>
               </div>
 
               <div className="grid md:grid-cols-2 gap-8 max-w-4xl mx-auto">
                 <div className="bg-[#0a1d37] rounded-[2.5rem] p-10 border border-white/10 flex flex-col text-white shadow-xl">
                   <h3 className="text-2xl font-sans font-bold mb-2">Basic</h3>
                   <p className="text-slate-400 text-sm mb-6">Ιδανικό για μικρά γραφεία.</p>
-                  <div className="mb-6"><span className="text-5xl font-black">19,90€</span><span className="text-slate-400">/μηνα</span></div>
+                  <div className="mb-6"><span className="text-5xl font-black">19,90€</span><span className="text-slate-400"> / μήνα</span></div>
                   <ul className="space-y-4 mb-8 flex-1 text-slate-300">
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>εως <strong>5 υποθέσεις</strong> τον μήνα</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Αυτόματη ταύτιση Ε9 & Βαρών</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Εξαγωγή PDF Αναφορών</span></li>
-                    <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>100% GDPR Compliant</span></li>
+                    <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Πρόσβαση με επιβεβαιωμένο email</span></li>
                   </ul>
                   <button onClick={() => setAppMode('APP')} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-5 rounded-2xl text-sm font-black uppercase tracking-widest transition-all shadow-xl transform hover:-translate-y-1">ΞΕΚΙΝΗΣΤΕ ΜΕ BASIC</button>
                 </div>
@@ -2420,12 +2694,12 @@ export default function App() {
                   <div className="absolute top-0 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-teal text-white px-6 py-1.5 rounded-full text-xs font-black uppercase tracking-widest">Προτεινομενο</div>
                   <h3 className="text-2xl font-sans font-bold mb-2">Pro</h3>
                   <p className="text-slate-400 text-sm mb-6 font-medium">Για γραφεία με μεγάλο όγκο υποθέσεων.</p>
-                  <div className="mb-6"><span className="text-5xl font-black">39,90€</span><span className="text-teal font-bold ml-1">/μηνα</span></div>
+                  <div className="mb-6"><span className="text-5xl font-black">39,90€</span><span className="text-teal font-bold ml-1"> / μήνα</span></div>
                   <ul className="space-y-4 mb-8 flex-1 text-slate-300 font-medium">
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span><strong>Απεριόριστες</strong> υποθέσεις</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Αυτόματη ταύτιση Ε9 & Βαρών</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Εξαγωγή PDF Αναφορών</span></li>
-                    <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>100% GDPR Compliant</span></li>
+                    <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Πρόσβαση με επιβεβαιωμένο email</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Άμεση υποστήριξη (Priority Support)</span></li>
                   </ul>
                   <button onClick={() => setAppMode('APP')} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-5 rounded-2xl text-sm font-black uppercase tracking-widest transition-all shadow-2xl shadow-emerald-600/20 transform hover:-translate-y-1">ΑΝΑΒΑΘΜΙΣΤΕ ΣΕ PRO</button>
@@ -2439,8 +2713,8 @@ export default function App() {
                <div className="w-20 h-20 rounded-3xl bg-teal/20 flex items-center justify-center text-teal mx-auto mb-8 glow-teal">
                  <ShieldCheck className="w-10 h-10" />
                </div>
-              <h2 className="text-4xl md:text-5xl font-sans font-bold text-slate-900 mb-6">Απόλυτη Προστασία & Συμμόρφωση με τον GDPR</h2>
-              <p className="text-slate-600 mb-10 text-lg leading-relaxed">Γνωρίζουμε πόσο ευαίσθητα είναι τα δεδομένα των πελατών σας. Γι' αυτό το ExoMatch PRO χτίστηκε με την αρχή <strong>Privacy by Design</strong>. Ο αλγόριθμος εκτελείται αποκλειστικά στον περιηγητή σας (Browser). <strong>Τα Excel, τα ΑΦΜ και οι οφειλές ΔΕΝ αποθηκεύονται και ΔΕΝ διαβιβάζονται ποτέ στους servers μας.</strong></p>
+              <h2 className="text-4xl md:text-5xl font-sans font-bold text-slate-900 mb-6">Πώς αποθηκεύονται οι υποθέσεις σας</h2>
+              <p className="text-slate-600 mb-10 text-lg leading-relaxed">Η ανάλυση γίνεται στον περιηγητή σας. Τα στοιχεία των φακέλων και οι εγγραφές που εισάγετε αποθηκεύονται στο Cloud Firestore για να συνεχίσετε την εργασία σας όταν συνδεθείτε ξανά. <button type="button" className="font-bold underline underline-offset-4" onClick={() => setLegalModal('PRIVACY')}>Πολιτική απορρήτου</button></p>
             </div>
           </section>
 
@@ -2497,7 +2771,7 @@ export default function App() {
               
               {authStatus !== 'RESET_PASSWORD' && (
                 <div className="mb-6 space-y-3">
-                    <button type="button" onClick={handleOAuthLogin} className="w-full flex items-center justify-center gap-3 py-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all text-sm font-black uppercase tracking-widest text-slate-900 shadow-xl">
+                    <button type="button" onClick={handleOAuthLogin} disabled={isLoggingIn} className="w-full flex items-center justify-center gap-3 py-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all text-sm font-black uppercase tracking-widest text-slate-900 shadow-xl">
                       <Globe className="w-5 h-5 text-teal" />
                       Συνδεση με Google
                     </button>
@@ -2649,7 +2923,7 @@ export default function App() {
 
               {authStatus !== 'RESET_PASSWORD' ? (
                 <div className="pt-6 text-center mt-2 border-t border-slate-200">
-                  <button type="button" onClick={() => { setIsLoginMode(!isLoginMode); setLoginError(''); setAcceptTerms(false); setIsLoggingIn(false); }} className="text-xs font-black uppercase tracking-widest text-teal hover:text-teal/80 transition-colors">
+                  <button type="button" disabled={isLoggingIn} onClick={() => { clearRegistrationForm(); setIsLoginMode(!isLoginMode); setLoginError(''); }} className="text-xs font-black uppercase tracking-widest text-teal hover:text-teal/80 transition-colors">
                     {isLoginMode ? "ΔΕΝ ΕΧΕΤΕ ΛΟΓΑΡΙΑΣΜΟ; ΚΑΝΤΕ ΕΓΓΡΑΦΗ" : "ΕΧΕΤΕ ΗΔΗ ΛΟΓΑΡΙΑΣΜΟ; ΚΑΝΤΕ ΕΙΣΟΔΟ"}
                   </button>
                 </div>
@@ -2677,9 +2951,16 @@ export default function App() {
             </div>
             <h2 className="text-3xl font-sans font-bold text-white mb-4">Επιβεβαίωση Email</h2>
             <p className="text-slate-400 mb-10 leading-relaxed font-medium">
-              Έχουμε στείλει ένα email επιβεβαίωσης στο <strong className="text-teal">{currentUser}</strong>. 
-              Παρακαλούμε ελέγξτε τα εισερχόμενά σας και κάντε κλικ στο σύνδεσμο για να ενεργοποιήσετε τον λογαριασμό σας.
+              Για να ενεργοποιήσετε τον λογαριασμό <strong className="text-teal">{currentUser}</strong>, επιβεβαιώστε το email σας. Αν δεν λάβατε μήνυμα, ζητήστε επαναποστολή.
             </p>
+            {verificationMessage && (
+              <p role={verificationMessage.type === 'error' ? 'alert' : 'status'} className={`mb-4 text-sm ${verificationMessage.type === 'error' ? 'text-rose-300' : 'text-teal'}`}>{verificationMessage.text}</p>
+            )}
+            {profileWarning && <div className="mb-4">{profileWarning}</div>}
+            <button type="button" onClick={handleResendVerification} disabled={isLoggingIn || resendSeconds > 0}
+              className="w-full py-3 mb-4 text-sm font-bold text-teal border border-teal/40 rounded-2xl hover:bg-teal/10 disabled:opacity-50">
+              {resendSeconds > 0 ? `Επαναποστολή σε ${resendSeconds} δευτ.` : 'Επαναποστολή email επιβεβαίωσης'}
+            </button>
             <button 
               onClick={handleCheckVerification} 
               disabled={isLoggingIn}
@@ -2687,7 +2968,7 @@ export default function App() {
             >
               {isLoggingIn ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Εχω κανει επιβεβαιωση'}
             </button>
-            <button onClick={handleLogout} className="text-xs font-bold text-slate-500 hover:text-teal transition-colors uppercase tracking-widest">
+            <button onClick={handleLogout} disabled={isLoggingIn} className="text-xs font-bold text-slate-500 hover:text-teal transition-colors uppercase tracking-widest disabled:opacity-50">
               Αποσυνδεση
             </button>
           </div>
@@ -2698,41 +2979,29 @@ export default function App() {
         </div>
       )}
 
+      {appMode === 'APP' && (authStatus === 'PAYWALL' || authStatus === 'AUTHORIZED') && profileWarning}
+
+      {appMode === 'APP' && authStatus === 'AUTHORIZED' && billingOpen && (
+        <div role="dialog" aria-modal="true" aria-label="Διαχείριση συνδρομής" className="fixed inset-0 z-[120] overflow-y-auto bg-slate-950/85 px-4 py-10">
+          <div className="mx-auto max-w-3xl rounded-3xl bg-[#0a1d37] p-6 text-white shadow-2xl">
+            <div className="mb-6 flex items-center justify-between">
+              <h2 className="text-xl font-bold">Συνδρομή ExoMatch</h2>
+              <button aria-label="Κλείσιμο" onClick={() => setBillingOpen(false)} className="p-2"><X /></button>
+            </div>
+            {billingPanel}
+          </div>
+        </div>
+      )}
+
       {/* 5. PAYWALL */}
       {appMode === 'APP' && authStatus === 'PAYWALL' && (
         <div className="min-h-screen bg-[#050b18] flex flex-col items-center justify-center p-4 relative overflow-hidden">
   <BackgroundWatermark />
-  <div className="w-full max-w-4xl glass-card rounded-[3rem] shadow-2xl overflow-hidden text-center p-12 relative z-10 glow-teal">
+  <div className="w-full max-w-4xl glass-card rounded-[3rem] shadow-2xl overflow-hidden text-center p-5 sm:p-12 relative z-10 glow-teal">
     <ExoMatchLogo className="h-24 mx-auto mb-8" />
-    <h2 className="text-4xl font-sans font-bold text-white mb-4">Ενεργοποίηση Συνδρομής</h2>
+    <h2 className="text-4xl font-sans font-bold text-white mb-4">Συνδρομή ExoMatch</h2>
     
-    {window !== window.top && (
-      <div className="mb-8 bg-rose-500/10 border border-rose-500/50 rounded-2xl p-4 flex items-start gap-3 text-left">
-        <AlertCircle className="w-6 h-6 text-rose-400 shrink-0 mt-0.5" />
-        <div>
-          <h4 className="text-rose-400 font-bold text-sm mb-1">Προσοχή: Εκτελείτε την εφαρμογή σε προεπισκόπηση (iframe)</h4>
-          <p className="text-rose-300/80 text-xs leading-relaxed">
-            Το Stripe δεν επιτρέπει πληρωμές μέσα σε iframe για λόγους ασφαλείας. Το κουμπί πληρωμής ενδέχεται να μην λειτουργεί. 
-            Παρακαλώ <strong>ανοίξτε την εφαρμογή σε νέα καρτέλα</strong> για να προχωρήσετε στην πληρωμή.
-          </p>
-        </div>
-      </div>
-    )}
-
-    <p className="text-slate-400 font-medium mb-12 bg-white/5 inline-block px-8 py-3 rounded-full border border-white/10 shadow-inner">
-      Επιλέξτε το <strong className="text-white">Basic (εως 5 υποθέσεις/μήνα)</strong> ή το <strong className="text-teal">Pro (Απεριόριστες)</strong>.
-    </p>
-
-    <div className="w-full min-h-[500px] bg-white rounded-[2rem] p-4 shadow-2xl">
-      <stripe-pricing-table
-        pricing-table-id={import.meta.env.VITE_STRIPE_PRICING_TABLE_ID || ""}
-        publishable-key={import.meta.env.VITE_STRIPE_PUBLIC_KEY || ""}
-        client-reference-id={auth.currentUser?.uid || ""}
-        customer-email={auth.currentUser?.email || ""}
-      >
-      </stripe-pricing-table>
-    </div>
-            
+    {billingPanel}
             <button onClick={handleLogout} className="mt-12 text-slate-500 hover:text-teal flex items-center gap-2 mx-auto font-black uppercase tracking-widest text-xs transition-colors">
               <LogOut className="w-4 h-4"/> Αποσυνδεση Λογαριασμου
             </button>
@@ -2816,7 +3085,7 @@ export default function App() {
               <button onClick={() => setCurrentView('DASHBOARD')} className={`w-full flex items-center gap-3 px-4 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all ${currentView === 'DASHBOARD' ? 'bg-[#0a1d37] text-white shadow-xl shadow-blue-900/20' : 'text-slate-600 hover:bg-blue-50/80'}`}><LayoutDashboard className="w-4 h-4" /> {t.dashboard}</button>
               <button onClick={() => setCurrentView('TUTORIAL')} className={`w-full flex items-center gap-3 px-4 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all ${currentView === 'TUTORIAL' ? 'bg-[#0a1d37] text-white shadow-xl shadow-blue-900/20' : 'text-slate-600 hover:bg-blue-50/80'}`}><BookOpen className="w-4 h-4" /> {t.tutorial}</button>
               <button onClick={() => setCurrentView('SETTINGS')} className={`w-full flex items-center gap-3 px-4 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all ${currentView === 'SETTINGS' ? 'bg-[#0a1d37] text-white shadow-xl shadow-blue-900/20' : 'text-slate-600 hover:bg-blue-50/80'}`}><Settings className="w-4 h-4" /> {t.settings}</button>
-              <a href="https://billing.stripe.com/p/login/00w28sa6H8b48YI6O09k400" target="_blank" rel="noopener noreferrer" className="w-full flex items-center gap-3 px-4 py-4 text-slate-600 hover:bg-blue-50/80 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all"><CreditCard className="w-4 h-4" /> {t.subscription}</a>
+              <button type="button" onClick={() => setBillingOpen(true)} className="w-full flex items-center gap-3 px-4 py-4 text-slate-600 hover:bg-blue-50/80 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all"><CreditCard className="w-4 h-4" /> {t.subscription}</button>
             </nav>
             <div className="pt-4 border-t border-slate-200/50">
               <div className="flex items-center justify-between px-2">
@@ -2827,6 +3096,7 @@ export default function App() {
           </aside>
 
           <main className="flex-1 p-8 md:p-12 overflow-y-auto pb-20 relative z-10">
+            <button type="button" className="mb-5 flex items-center gap-2 font-bold md:hidden" onClick={() => setBillingOpen(true)}><CreditCard className="w-5 h-5" /> Συνδρομή</button>
             {currentView === 'DASHBOARD' && (
               <>
                 <header className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-10 gap-4">
@@ -2838,14 +3108,14 @@ export default function App() {
                     {userPlan === 'BASIC' && currentUser !== 'info@bizboost.gr' && (
                       <div className="flex flex-col items-end">
                         <span className="text-xs font-bold text-slate-500 bg-white px-3 py-1.5 rounded-full shadow-sm border border-blue-100 mb-1">
-                          Υποθέσεις: <span className={usageCount >= 10 ? 'text-rose-600' : 'text-blue-600'}>{usageCount} / 10</span>
+                          Υποθέσεις: <span className={usageCount >= 5 ? 'text-rose-600' : 'text-blue-600'}>{usageCount} / 5</span>
                         </span>
-                        {usageCount >= 8 && <span className="text-[10px] text-amber-600 font-bold">Πλησιάζετε το όριο!</span>}
+                        {usageCount >= 4 && usageCount < 5 && <span className="text-[10px] text-amber-600 font-bold">Πλησιάζετε το όριο!</span>}
                       </div>
                     )}
                     <button onClick={() => {
                         if (currentUser !== 'info@bizboost.gr' && userPlan === 'BASIC' && usageCount >= 5) {
-                           alert("Έχετε φτάσει το μηνιαίο όριο των 5 υποθέσεων του Basic πλάνου.\n\nΠαρακαλώ αναβαθμίστε σε PRO από το μενού 'Συνδρομή'.");
+                           alert("Έχετε φτάσει το μηνιαίο όριο των 5 υποθέσεων του Basic πλάνου.\n\nΓια αλλαγή πλάνου, επικοινωνήστε με την υποστήριξη από το μενού 'Συνδρομή'.");
                         } else { setIsModalOpen(true); }
                     }} className="bg-teal-600 hover:bg-teal-700 text-white px-6 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest flex items-center gap-2 shadow-xl shadow-teal-600/20 transition-all transform hover:-translate-y-1"><Plus className="w-5 h-5" /> {t.newCase}</button>
                   </div>
