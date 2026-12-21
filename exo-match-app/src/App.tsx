@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx';
 import { AlertTriangle, Lock, Printer, Trash2, FileSpreadsheet, Plus, FolderOpen, ChevronLeft, LayoutDashboard, Settings, X, LogOut, CreditCard, Loader2, KeyRound, Globe, Info, Landmark, Building, Unlink, ShieldCheck, ChevronRight, CheckCircle2, Scale, ArrowLeft, BookOpen, FileUp, Wand2, FileDown, Check, Phone, Mail, MapPin, Link2, Car, Wallet, AlertCircle, Zap, XCircle } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Asset, FundAsset, Collateral, SingularizedAsset, FinancialAsset } from './types';
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, updatePassword, sendEmailVerification, GoogleAuthProvider, signInWithPopup, type User } from "firebase/auth";
+import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, updatePassword, sendEmailVerification, GoogleAuthProvider, signInWithPopup, getAdditionalUserInfo, type User } from "firebase/auth";
 import { collection, query, where, onSnapshot, doc, setDoc, getDoc, deleteDoc, updateDoc, runTransaction } from "firebase/firestore";
 import { auth, db } from './firebase';
 import { RESEND_DELAY_MS, errorCode, verificationError, remainingSeconds, newProfile } from './emailVerification';
@@ -344,7 +344,8 @@ export default function App() {
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false); const [loginError, setLoginError] = useState('');
   const [verificationMessage, setVerificationMessage] = useState<{ type: 'success' | 'error' | 'info', text: string } | null>(null);
-  const [profileError, setProfileError] = useState('');
+  const [profileError, setProfileError] = useState<{ uid: string, text: string, basic?: boolean } | null>(null);
+  const afmRequest = useRef(0);
   const [resendUntil, setResendUntil] = useState(0);
   const [verificationClock, setVerificationClock] = useState(Date.now());
   const verificationBusy = useRef(false);
@@ -352,10 +353,10 @@ export default function App() {
   const pendingProfile = useRef<{ uid: string, fields: Record<string, unknown> } | null>(null);
   const resendSeconds = remainingSeconds(resendUntil, verificationClock);
   useEffect(() => {
-    if (!resendUntil) return;
-    const timer = window.setInterval(() => setVerificationClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [resendUntil]);
+    if (appMode !== 'APP' || authStatus !== 'UNVERIFIED_EMAIL' || !resendSeconds) return;
+    const timer = window.setTimeout(() => setVerificationClock(Date.now()), 1000);
+    return () => window.clearTimeout(timer);
+  }, [appMode, authStatus, resendUntil, verificationClock, resendSeconds]);
   const [currentUser, setCurrentUser] = useState<string | null>(null);
   
   const [userPlan, setUserPlan] = useState<'BASIC' | 'PRO'>('BASIC');
@@ -435,7 +436,7 @@ export default function App() {
   const stripeSubUnsubscribe = useRef<(() => void) | null>(null);
   const [saveStatus, setSaveStatus] = useState<'SAVED' | 'SAVING' | 'ERROR'>('SAVED');
 
-  const checkUserAccess = async (user: any) => {
+  const checkUserAccess = async (user: User) => {
     if (auth.currentUser?.uid !== user.uid) return;
     setCurrentUser(user.email);
     if (!user.emailVerified) { setAuthStatus('UNVERIFIED_EMAIL'); return; }
@@ -464,7 +465,7 @@ export default function App() {
     }
     
     stripeSubUnsubscribe.current = onSnapshot(q, (snapshot) => {
-      if (auth.currentUser?.uid !== user.uid || !auth.currentUser.emailVerified) return;
+      if (auth.currentUser?.uid !== user.uid || auth.currentUser?.emailVerified !== true) return;
       if (!snapshot.empty) {
         setAuthStatus('AUTHORIZED');
         const subData = snapshot.docs[0].data();
@@ -486,7 +487,14 @@ export default function App() {
       stripeSubUnsubscribe.current = null;
       if (user) {
         await checkUserAccess(user);
-      } else { setCurrentUser(null); setAuthStatus('LOGIN'); setVerificationMessage(null); setProfileError(''); setResendUntil(0); }
+      } else {
+        pendingProfile.current = null;
+        setCurrentUser(null);
+        setAuthStatus('LOGIN');
+        setVerificationMessage(null);
+        setProfileError(null);
+        setResendUntil(0);
+      }
     });
     return () => {
       unsubscribeAuth();
@@ -560,14 +568,16 @@ export default function App() {
 
   const handleAfmChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value.replace(/\D/g, '');
+    const request = ++afmRequest.current;
     setRegisterAfm(val);
+    setIsFetchingAfm(false);
     
     if (requireInvoice && val.length === 9) {
       setIsFetchingAfm(true);
       try {
         const response = await fetch(`/api/aade/afm/${val}`);
         const data = await response.json();
-        
+        if (request !== afmRequest.current) return;
         if (response.ok) {
           setRegisterOfficeName(data.name || '');
           setRegisterAddress(data.address || '');
@@ -578,12 +588,31 @@ export default function App() {
           alert(`Σφάλμα ΑΑΔΕ: ${data.error}`);
         }
       } catch (err) {
+        if (request !== afmRequest.current) return;
         console.error('Error fetching AFM:', err);
         alert('Αποτυχία σύνδεσης με τον διακομιστή.');
       } finally {
-        setIsFetchingAfm(false);
+        if (request === afmRequest.current) setIsFetchingAfm(false);
       }
     }
+  };
+
+  const clearRegistrationForm = () => {
+    // Ignore any late lookup from the previous registration.
+    afmRequest.current++;
+    setIsFetchingAfm(false);
+    setLoginPassword('');
+    setRegisterConfirmPassword('');
+    setRegisterFullName('');
+    setRegisterOfficeName('');
+    setRegisterProfession('');
+    setRegisterPhone('');
+    setRegisterAfm('');
+    setRequireInvoice(false);
+    setRegisterAddress('');
+    setRegisterDoy('');
+    setAcceptTerms(false);
+    setIsLoginMode(true);
   };
 
   const ensureUserProfile = async (user: User, fields: Record<string, unknown> = {}) => {
@@ -600,23 +629,51 @@ export default function App() {
     });
   };
 
+  // Existing accounts opt in to creating a missing profile. Never
+  // infer a missing document from a failed read, or overwrite an existing one.
+  const checkExistingProfile = async (user: User) => {
+    try {
+      const snapshot = await getDoc(doc(db, 'users', user.uid));
+      if (auth.currentUser?.uid === user.uid && !snapshot.exists()) {
+        setProfileError({ uid: user.uid, basic: true, text: 'Δεν βρέθηκε προφίλ. Μπορείτε να δημιουργήσετε βασικό προφίλ με τα στοιχεία του λογαριασμού σας.' });
+      }
+    } catch (error) {
+      const code = errorCode(error);
+      console.warn('ExoMatch profile lookup failed:', code);
+      if (auth.currentUser?.uid === user.uid) {
+        setProfileError({ uid: user.uid, basic: true, text: 'Δεν ήταν δυνατός ο έλεγχος του προφίλ (' + code + '). Μπορείτε να επαναλάβετε τον έλεγχο και να δημιουργήσετε βασικό προφίλ αν λείπει.' });
+      }
+    }
+  };
+
   const recoverProfile = async (user: User) => {
+    if (auth.currentUser?.uid !== user.uid) return;
     const pending = pendingProfile.current;
     try {
       await ensureUserProfile(user, pending?.uid === user.uid ? pending.fields : {
         fullName: user.displayName || '', officeName: ''
       });
       if (auth.currentUser?.uid === user.uid) {
-        setProfileError('');
+        setProfileError(null);
         if (pendingProfile.current?.uid === user.uid) pendingProfile.current = null;
       }
     } catch (error) {
       const code = errorCode(error);
       console.warn('ExoMatch profile creation failed:', code);
       if (auth.currentUser?.uid === user.uid) {
-        setProfileError('Ο λογαριασμός υπάρχει, αλλά δεν αποθηκεύτηκε το προφίλ. Δοκιμάστε ξανά ή επικοινωνήστε με την υποστήριξη (' + code + ').');
+        setProfileError({ uid: user.uid, text: 'Δεν ολοκληρώθηκε η αποθήκευση του προφίλ (' + code + '). Δοκιμάστε ξανά ή επικοινωνήστε με την υποστήριξη.' });
       }
     }
+  };
+
+  const handleProfileRetry = async () => {
+    const user = auth.currentUser;
+    if (!user || user.uid !== profileError?.uid || verificationBusy.current) return;
+    verificationBusy.current = true;
+    setIsLoggingIn(true);
+    try {
+      await recoverProfile(user);
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
   };
 
   const requestVerification = async (user: User) => {
@@ -653,13 +710,14 @@ export default function App() {
     verificationBusy.current = true;
     setIsLoggingIn(true);
     setVerificationMessage(null);
-    setProfileError('');
+    setProfileError(null);
     try {
       if (isLoginMode) {
         const { user } = await signInWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
         setResendUntil(resendAttempts.current.get(user.uid) || 0);
         setVerificationClock(Date.now());
-        if (!user.emailVerified) await recoverProfile(user);
+        clearRegistrationForm();
+        void checkExistingProfile(user);
       } else {
         const { user } = await createUserWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
         pendingProfile.current = { uid: user.uid, fields: {
@@ -667,6 +725,7 @@ export default function App() {
           profession: registerProfession, phone: registerPhone, afm: registerAfm,
           requireInvoice, address: registerAddress, doy: registerDoy
         }};
+        clearRegistrationForm();
         // A failure in either operation must not suppress the other.
         await Promise.all([recoverProfile(user), requestVerification(user)]);
       }
@@ -695,10 +754,10 @@ export default function App() {
       if (auth.currentUser?.uid !== user.uid) return;
       if (user.emailVerified) {
         await user.getIdToken(true);
-        await recoverProfile(user);
+        if (pendingProfile.current?.uid === user.uid) await recoverProfile(user);
         if (auth.currentUser?.uid === user.uid) await checkUserAccess(user);
       } else {
-        await Promise.all([recoverProfile(user), requestVerification(user)]);
+        await requestVerification(user);
       }
     } catch (error) {
       console.warn('ExoMatch verification check failed:', errorCode(error));
@@ -707,19 +766,29 @@ export default function App() {
   };
 
   const handleOAuthLogin = async () => {
+    if (verificationBusy.current) return;
+    verificationBusy.current = true;
+    setIsLoggingIn(true);
     setLoginError('');
+    setVerificationMessage(null);
+    setProfileError(null);
     try {
-      const provider = new GoogleAuthProvider();
-      const result = await signInWithPopup(auth, provider);
-      await ensureUserProfile(result.user, { fullName: result.user.displayName || '', officeName: '' });
-    } catch (error: any) { 
-      console.error(error);
-      if (error.code === 'auth/cancelled-popup-request' || error.code === 'auth/popup-closed-by-user') {
+      const result = await signInWithPopup(auth, new GoogleAuthProvider());
+      clearRegistrationForm();
+      if (getAdditionalUserInfo(result)?.isNewUser) {
+        await recoverProfile(result.user);
+      } else {
+        void checkExistingProfile(result.user);
+      }
+    } catch (error) {
+      const code = errorCode(error);
+      console.warn('ExoMatch Google sign in failed:', code);
+      if (code === 'auth/cancelled-popup-request' || code === 'auth/popup-closed-by-user') {
         setLoginError('Η διαδικασία σύνδεσης ακυρώθηκε από τον χρήστη.');
       } else {
-        setLoginError(`Σφάλμα σύνδεσης: ${error.message || 'Αποτυχία'}`); 
+        setLoginError('Δεν ολοκληρώθηκε η σύνδεση με Google (' + code + ').');
       }
-    }
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
   };
 
   const calculatePasswordStrength = (password: string) => {
@@ -735,7 +804,19 @@ export default function App() {
   const strengthLabels = ['Πολύ Αδύναμος', 'Αδύναμος', 'Μέτριος', 'Ισχυρός', 'Πολύ Ισχυρός'];
   const strengthColors = ['bg-rose-500', 'bg-orange-500', 'bg-amber-400', 'bg-teal-500', 'bg-emerald-500'];
 
-  const handleLogout = async () => { if (verificationBusy.current) return; await signOut(auth); pendingProfile.current = null; setVerificationMessage(null); setProfileError(''); setResendUntil(0); setLoginEmail(''); setLoginPassword(''); setCurrentView('DASHBOARD'); setAppMode('LANDING'); };
+  const handleLogout = async () => {
+    if (verificationBusy.current) return;
+    await signOut(auth);
+    pendingProfile.current = null;
+    clearRegistrationForm();
+    setVerificationMessage(null);
+    setProfileError(null);
+    setResendUntil(0);
+    setLoginEmail('');
+    setLoginError('');
+    setCurrentView('DASHBOARD');
+    setAppMode('LANDING');
+  };
   const handleCheckVerification = async () => {
     const user = auth.currentUser;
     if (!user || verificationBusy.current) return;
@@ -746,7 +827,7 @@ export default function App() {
       if (auth.currentUser?.uid !== user.uid) return;
       if (user.emailVerified) {
         await user.getIdToken(true);
-        await recoverProfile(user);
+        if (pendingProfile.current?.uid === user.uid) await recoverProfile(user);
         if (auth.currentUser?.uid === user.uid) await checkUserAccess(user);
       } else {
         setVerificationMessage({ type: 'info', text: 'Το email δεν έχει επιβεβαιωθεί ακόμη. Ελέγξτε και την ανεπιθύμητη αλληλογραφία ή ζητήστε επαναποστολή.' });
@@ -2170,6 +2251,18 @@ export default function App() {
     ); 
   }
 
+  const profileWarning = profileError && auth.currentUser?.uid === profileError.uid && (
+    <div role="alert" className="relative z-10 rounded-xl bg-amber-50 p-4 text-sm text-amber-950 text-center print:hidden">
+      <p>{profileError.text}</p>
+      <button type="button" className="mt-2 font-bold underline disabled:opacity-50" onClick={handleProfileRetry} disabled={isLoggingIn}>
+        {profileError.basic ? 'Έλεγχος και δημιουργία προφίλ αν λείπει' : 'Επανάληψη αποθήκευσης προφίλ'}
+      </button>
+      {authStatus !== 'UNVERIFIED_EMAIL' && (
+        <button type="button" className="ml-3 text-xs underline" onClick={() => setProfileError(null)}>Κλείσιμο</button>
+      )}
+    </div>
+  );
+
   // Comparison Section Icons
   const ComparisonIcon = ({ type }: { type: 'manual' | 'exomatch' }) => (
     <div className={`w-12 h-12 rounded-2xl flex items-center justify-center mb-6 ${type === 'manual' ? 'bg-rose-500/10 text-rose-500' : 'bg-teal/10 text-teal'}`}>
@@ -2603,7 +2696,7 @@ export default function App() {
               
               {authStatus !== 'RESET_PASSWORD' && (
                 <div className="mb-6 space-y-3">
-                    <button type="button" onClick={handleOAuthLogin} className="w-full flex items-center justify-center gap-3 py-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all text-sm font-black uppercase tracking-widest text-slate-900 shadow-xl">
+                    <button type="button" onClick={handleOAuthLogin} disabled={isLoggingIn} className="w-full flex items-center justify-center gap-3 py-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all text-sm font-black uppercase tracking-widest text-slate-900 shadow-xl">
                       <Globe className="w-5 h-5 text-teal" />
                       Συνδεση με Google
                     </button>
@@ -2755,7 +2848,7 @@ export default function App() {
 
               {authStatus !== 'RESET_PASSWORD' ? (
                 <div className="pt-6 text-center mt-2 border-t border-slate-200">
-                  <button type="button" onClick={() => { setIsLoginMode(!isLoginMode); setLoginError(''); setAcceptTerms(false); setIsLoggingIn(false); }} className="text-xs font-black uppercase tracking-widest text-teal hover:text-teal/80 transition-colors">
+                  <button type="button" disabled={isLoggingIn} onClick={() => { clearRegistrationForm(); setIsLoginMode(!isLoginMode); setLoginError(''); }} className="text-xs font-black uppercase tracking-widest text-teal hover:text-teal/80 transition-colors">
                     {isLoginMode ? "ΔΕΝ ΕΧΕΤΕ ΛΟΓΑΡΙΑΣΜΟ; ΚΑΝΤΕ ΕΓΓΡΑΦΗ" : "ΕΧΕΤΕ ΗΔΗ ΛΟΓΑΡΙΑΣΜΟ; ΚΑΝΤΕ ΕΙΣΟΔΟ"}
                   </button>
                 </div>
@@ -2788,7 +2881,7 @@ export default function App() {
             {verificationMessage && (
               <p role={verificationMessage.type === 'error' ? 'alert' : 'status'} className={`mb-4 text-sm ${verificationMessage.type === 'error' ? 'text-rose-300' : 'text-teal'}`}>{verificationMessage.text}</p>
             )}
-            {profileError && <p role="alert" className="mb-4 text-sm text-rose-300">{profileError}</p>}
+            {profileWarning && <div className="mb-4">{profileWarning}</div>}
             <button type="button" onClick={handleResendVerification} disabled={isLoggingIn || resendSeconds > 0}
               className="w-full py-3 mb-4 text-sm font-bold text-teal border border-teal/40 rounded-2xl hover:bg-teal/10 disabled:opacity-50">
               {resendSeconds > 0 ? `Επαναποστολή σε ${resendSeconds} δευτ.` : 'Επαναποστολή email επιβεβαίωσης'}
@@ -2810,6 +2903,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {appMode === 'APP' && (authStatus === 'PAYWALL' || authStatus === 'AUTHORIZED') && profileWarning}
 
       {/* 5. PAYWALL */}
       {appMode === 'APP' && authStatus === 'PAYWALL' && (
