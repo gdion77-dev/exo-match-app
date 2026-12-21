@@ -4,187 +4,14 @@ import axios from 'axios';
 import { parseStringPromise, processors } from 'xml2js';
 import path from 'path';
 import dotenv from 'dotenv';
-import Stripe from 'stripe';
 
 dotenv.config();
-
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || '', {
-  apiVersion: '2023-10-16' as any,
-});
 
 async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  // Stripe Webhook MUST be before express.json() to get the raw body
-  app.post('/api/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
-    const sig = req.headers['stripe-signature'];
-    const endpointSecret = process.env.STRIPE_WEBHOOK_SECRET;
-
-    let event;
-
-    try {
-      if (!endpointSecret) throw new Error("Missing STRIPE_WEBHOOK_SECRET");
-      event = stripe.webhooks.constructEvent(req.body, sig as string, endpointSecret);
-    } catch (err: any) {
-      console.error(`Webhook Error: ${err.message}`);
-      return res.status(400).send(`Webhook Error: ${err.message}`);
-    }
-
-    // Handle the checkout.session.completed event
-    if (event.type === 'checkout.session.completed') {
-      const session = event.data.object as Stripe.Checkout.Session;
-      
-      // Get customer details
-      const customerEmail = session.customer_details?.email;
-      const customerName = session.customer_details?.name;
-      const amountTotal = session.amount_total ? session.amount_total / 100 : 0; // Convert cents to euros
-      
-      // Get Tax ID if the customer provided one (for B2B / Invoices)
-      const taxId = session.customer_details?.tax_ids?.[0]?.value;
-      
-      // Get Postal Code to determine VAT rate (17% vs 24%)
-      const postalCode = session.customer_details?.address?.postal_code;
-      
-      console.log(`Payment successful for ${customerEmail}. Amount: €${amountTotal}. Tax ID: ${taxId || 'None'}. TK: ${postalCode || 'None'}`);
-
-      try {
-        // Call Prosvasis Run API to issue the invoice/receipt
-        await issueProsvasisInvoice({
-          email: customerEmail,
-          name: customerName,
-          amount: amountTotal,
-          stripeSessionId: session.id,
-          taxId: taxId,
-          postalCode: postalCode
-        });
-      } catch (error) {
-        console.error('Failed to issue invoice in Prosvasis:', error);
-      }
-    }
-
-    res.status(200).end();
-  });
-
   app.use(express.json());
-
-  // Prosvasis Run Integration Function
-  async function issueProsvasisInvoice(data: { email?: string | null, name?: string | null, amount: number, stripeSessionId: string, taxId?: string, postalCode?: string | null }) {
-    const username = process.env.PROSVASIS_USERNAME;
-    const password = process.env.PROSVASIS_PASSWORD;
-    
-    // Σταθερές βάσει των οδηγιών του χρήστη
-    const seriesAL = '7068'; // ΑΠΥ
-    const seriesTIM = '7067'; // ΤΠΥ
-    const paymentMethodCode = '400'; // Πιστωτική Κάρτα
-    const appId = '703'; // ENTERSOFTONE Go App ID
-    
-    if (!username || !password) {
-      console.warn('Prosvasis credentials not set. Skipping invoice generation.');
-      return;
-    }
-
-    console.log('Initiating Prosvasis Run API call for:', data.email);
-
-    try {
-      const baseUrl = 'https://go.s1cloud.net/s1services';
-      const headers = {
-        's1code': username,
-        'Content-Type': 'application/json'
-      };
-
-      let trdr = null;
-
-      // ΒΗΜΑ 1: Εύρεση ή Δημιουργία Πελάτη
-      if (data.taxId) {
-        const searchRes = await axios.post(`${baseUrl}/list/customer`, {
-          appId: appId,
-          token: password,
-          filters: `CUSTOMER.AFM=${data.taxId}`
-        }, { headers });
-
-        if (searchRes.data && searchRes.data.success && searchRes.data.rows && searchRes.data.rows.length > 0) {
-          trdr = searchRes.data.rows[0].TRDR;
-        }
-      }
-
-      if (!trdr) {
-        const customerData: any = {
-          NAME: data.name || 'Πελάτης Λιανικής',
-          EMAIL: data.email || '',
-          ZIP: data.postalCode || ''
-        };
-        if (data.taxId) {
-          customerData.AFM = data.taxId;
-        }
-
-        const createRes = await axios.post(`${baseUrl}/set/customer`, {
-          appId: appId,
-          token: password,
-          data: {
-            CUSTOMER: [customerData]
-          }
-        }, { headers });
-
-        if (createRes.data && createRes.data.success) {
-          trdr = createRes.data.id;
-        } else {
-          throw new Error("Failed to create customer in Prosvasis: " + JSON.stringify(createRes.data));
-        }
-      }
-
-      const isReducedVat = (tk: string | null | undefined) => {
-        if (!tk) return false;
-        const cleanTk = tk.replace(/\s/g, '');
-        const reducedPrefixes = ['811', '812', '813', '814', '821', '822', '823', '831', '832', '853', '854'];
-        return reducedPrefixes.some(prefix => cleanTk.startsWith(prefix));
-      };
-
-      const hasReducedVat = isReducedVat(data.postalCode);
-      const vatPercent = hasReducedVat ? 17 : 24;
-      const vatCode = hasReducedVat ? '1170' : '1410';
-      const itemCode = hasReducedVat ? '0000008' : '0000007';
-
-      const netAmount = data.amount / (1 + (vatPercent / 100));
-      const isInvoice = !!data.taxId;
-      const documentSeries = isInvoice ? seriesTIM : seriesAL;
-
-      const invoicePayload = {
-        appId: appId,
-        token: password,
-        data: {
-          SALDOC: [
-            {
-              SERIES: documentSeries,
-              TRDR: trdr,
-              PAYMENT: paymentMethodCode,
-              REMARKS: `Εξόφληση συνδρομής (Stripe ID: ${data.stripeSessionId})`
-            }
-          ],
-          SRVLINES: [
-            {
-              LINENUM: 1,
-              MTRL_SERVICE_CODE: itemCode,
-              QTY1: 1,
-              PRICE: Number(netAmount.toFixed(2)),
-              VAT: vatCode
-            }
-          ]
-        }
-      };
-
-      const invoiceResponse = await axios.post(`${baseUrl}/set/saldoc`, invoicePayload, { headers });
-      
-      if (invoiceResponse.data && invoiceResponse.data.success) {
-        console.log(`Prosvasis Document (${documentSeries}) Created Successfully. ID:`, invoiceResponse.data.id);
-      } else {
-        console.error('Prosvasis Document Creation Failed:', invoiceResponse.data);
-      }
-      
-    } catch (error: any) {
-      console.error('Prosvasis API Error:', error.response?.data || error.message);
-    }
-  }
 
   // AADE API Route
   app.get('/api/aade/afm/:afm', async (req: any, res: any) => {
@@ -281,7 +108,7 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
+    app.get('/{*path}', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

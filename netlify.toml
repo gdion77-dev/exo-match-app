@@ -1,0 +1,14 @@
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+  external_node_modules = ["firebase-admin", "@google-cloud/firestore"]
+
+[[redirects]]
+  from = "/viva/success"
+  to = "/index.html"
+  status = 200
+
+[[redirects]]
+  from = "/viva/failure"
+  to = "/index.html"
+  status = 200

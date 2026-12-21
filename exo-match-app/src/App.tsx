@@ -4,8 +4,9 @@ import { AlertTriangle, Lock, Printer, Trash2, FileSpreadsheet, Plus, FolderOpen
 import { motion } from 'motion/react';
 import { Asset, FundAsset, Collateral, SingularizedAsset, FinancialAsset } from './types';
 import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, updatePassword, sendEmailVerification, GoogleAuthProvider, signInWithPopup, getAdditionalUserInfo, type User } from "firebase/auth";
-import { collection, query, where, onSnapshot, doc, setDoc, getDoc, deleteDoc, updateDoc, runTransaction } from "firebase/firestore";
+import { collection, query, where, onSnapshot, doc, setDoc, getDoc, getDocsFromServer, deleteDoc, updateDoc, runTransaction } from "firebase/firestore";
 import { auth, db } from './firebase';
+import { BillingPanel, billingRequest, type BillingStatus } from './Billing';
 import { RESEND_DELAY_MS, errorCode, verificationError, remainingSeconds, newProfile } from './emailVerification';
 
 enum OperationType {
@@ -322,7 +323,11 @@ const fuzzyMatchStrings = (s1: string, s2: string) => {
 };
 
 export default function App() {
-  const [appMode, setAppMode] = useState<'LANDING' | 'APP'>('LANDING');
+  const returning = useRef(/^\/viva\/(success|failure)\/?$/.test(location.pathname) ? new URL(location.href) : null);
+  const [appMode, setAppMode] = useState<'LANDING' | 'APP'>(returning.current ? 'APP' : 'LANDING');
+  useEffect(() => {
+    if (returning.current) history.replaceState(null, '', '/');
+  }, []);
   const [showIntro, setShowIntro] = useState(true);
   const [lang] = useState<'EL'>('EL');
   const t = translations[lang];
@@ -433,48 +438,72 @@ export default function App() {
   const [listA, setListA] = useState<Asset[]>([]); const [listB, setListB] = useState<FundAsset[]>([]); const [listC, setListC] = useState<Collateral[]>([]); const [listD, setListD] = useState<FinancialAsset[]>([]);
   const [newPassword, setNewPassword] = useState(''); const [confirmPassword, setConfirmPassword] = useState('');
   const [settingsMessage, setSettingsMessage] = useState<{type: 'success' | 'error', text: string} | null>(null);
-  const stripeSubUnsubscribe = useRef<(() => void) | null>(null);
+  const accessRequest = useRef(0);
+  const [billing, setBilling] = useState<BillingStatus | null>(null);
+  const [billingOpen, setBillingOpen] = useState(false);
+  const [billingMessage, setBillingMessage] = useState('');
+  const [hasPriorAccess, setHasPriorAccess] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'SAVED' | 'SAVING' | 'ERROR'>('SAVED');
 
   const checkUserAccess = async (user: User) => {
     if (auth.currentUser?.uid !== user.uid) return;
+    const generation = ++accessRequest.current;
+    const current = () => generation === accessRequest.current && auth.currentUser?.uid === user.uid;
     setCurrentUser(user.email);
     if (!user.emailVerified) { setAuthStatus('UNVERIFIED_EMAIL'); return; }
-    if (user.email === 'info@bizboost.gr' || user.email === 'gdion77@gmail.com') { setAuthStatus('AUTHORIZED'); setUserPlan('PRO'); return; }
-    
-    // 1. Check Admin collection first
-    try {
-      const adminDoc = await getDoc(doc(db, 'Admin', user.uid));
-      if (auth.currentUser?.uid !== user.uid) return;
-      if (adminDoc.exists() && adminDoc.data().status === 'active') {
-        setAuthStatus('AUTHORIZED');
-        setUserPlan('PRO');
-        return; // Bypass Stripe check
+    let prior: 'BASIC' | 'PRO' | null = null;
+    if (user.email === 'info@bizboost.gr' || user.email === 'gdion77@gmail.com') {
+      prior = 'PRO';
+    } else {
+      try {
+        const admin = await getDoc(doc(db, 'Admin', user.uid));
+        if (!current()) return;
+        if (admin.data()?.status === 'active') prior = 'PRO';
+      } catch { /* The server separately checks existing access before issuing any order. */ }
+      if (!prior && current()) {
+        try {
+          const previous = await getDocsFromServer(query(collection(db, 'customers', user.uid, 'subscriptions'),
+            where('status', 'in', ['tracking', 'active', 'trialing'])));
+          if (!previous.empty) prior = String(previous.docs[0].data().role).toLowerCase() === 'pro' ? 'PRO' : 'BASIC';
+        } catch { /* A missing legacy collection cannot establish payment. */ }
       }
-    } catch (e) {
-      console.log("Admin check err", e);
     }
-
-    if (auth.currentUser?.uid !== user.uid) return;
-    // 2. Proceed to Stripe check if not admin
-    const subRef = collection(db, 'customers', user.uid, 'subscriptions');
-    const q = query(subRef, where('status', 'in', ['tracking', 'active', 'trialing']));
-    
-    if (stripeSubUnsubscribe.current) {
-      stripeSubUnsubscribe.current();
+    if (!current()) return;
+    const callback = returning.current;
+    let message = '';
+    let status: BillingStatus | null = null;
+    if (callback) {
+      const orderCode = callback.searchParams.get('s');
+      const transactionId = callback.searchParams.get('t');
+      if (callback.pathname.startsWith('/viva/success') && transactionId && orderCode) {
+        try {
+          status = await billingRequest(user, { action: 'confirm', orderCode, transactionId });
+        } catch { /* The webhook may still complete independently. */ }
+      }
+      if (!current()) return;
     }
-    
-    stripeSubUnsubscribe.current = onSnapshot(q, (snapshot) => {
-      if (auth.currentUser?.uid !== user.uid || auth.currentUser?.emailVerified !== true) return;
-      if (!snapshot.empty) {
-        setAuthStatus('AUTHORIZED');
-        const subData = snapshot.docs[0].data();
-        setUserPlan((subData.role || 'basic').toLowerCase() === 'pro' ? 'PRO' : 'BASIC');
-      } else { setAuthStatus('PAYWALL'); }
-    });
+    if (!status) {
+      try { status = await billingRequest(user, { action: 'status' }); }
+      catch { /* Show an explicit retry and never infer payment from a URL. */ }
+    }
+    if (!current() || !user.emailVerified) return;
+    if (callback) {
+      returning.current = null;
+      message = status?.active
+        ? (status.environment === 'demo' ? 'Η δοκιμαστική συνδρομή είναι ενεργή.' : 'Η συνδρομή είναι ενεργή.')
+        : 'Η πληρωμή δεν έχει επιβεβαιωθεί. Αν έγινε χρέωση, ελέγξτε ξανά τη συνδρομή σας πριν επιχειρήσετε νέα πληρωμή.';
+      setBillingOpen(!!status?.active);
+    }
+    setBillingMessage(message);
+    setBilling(status);
+    setHasPriorAccess(!!prior);
+    const paid = status?.environment === 'live' && status.active ? status.plan : null;
+    setUserPlan(prior ?? paid ?? 'BASIC');
+    setAuthStatus(prior || paid ? 'AUTHORIZED' : 'PAYWALL');
     try {
       const usageDocRef = doc(db, 'user_usage', user.uid);
       const usageSnap = await getDoc(usageDocRef);
+      if (!current()) return;
       const currentMonthStr = new Date().toISOString().slice(0, 7); 
       if (usageSnap.exists() && usageSnap.data().month === currentMonthStr) { setUsageCount(usageSnap.data().count || 0); } else { setUsageCount(0); }
     } catch (e) { console.log("Usage tracking err."); }
@@ -483,9 +512,13 @@ export default function App() {
   useEffect(() => {
     if (appMode === 'LANDING') return; 
     const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
-      stripeSubUnsubscribe.current?.();
-      stripeSubUnsubscribe.current = null;
+      accessRequest.current++;
+      setBilling(null);
+      setHasPriorAccess(false);
+      setBillingMessage('');
+      setBillingOpen(false);
       if (user) {
+        setAuthStatus('INITIALIZING');
         await checkUserAccess(user);
       } else {
         pendingProfile.current = null;
@@ -498,17 +531,20 @@ export default function App() {
     });
     return () => {
       unsubscribeAuth();
-      stripeSubUnsubscribe.current?.();
-      stripeSubUnsubscribe.current = null;
+      accessRequest.current++;
     };
   }, [appMode]);
 
+  const refreshBilling = () => {
+    const user = auth.currentUser;
+    if (user?.emailVerified) void checkUserAccess(user);
+  };
   useEffect(() => {
-    if (authStatus === 'PAYWALL' && appMode === 'APP') {
-      const script = document.createElement('script'); script.src = "https://js.stripe.com/v3/pricing-table.js"; script.async = true;
-      document.body.appendChild(script); return () => { if (document.body.contains(script)) document.body.removeChild(script); };
-    }
-  }, [authStatus, appMode]);
+    if (appMode !== 'APP' || !billing?.active || !billing.until) return;
+    // Browser timers cannot safely represent an entire calendar month.
+    const timer = window.setTimeout(refreshBilling, Math.min(24 * 3600_000, Math.max(1000, billing.until - Date.now() + 1000)));
+    return () => window.clearTimeout(timer);
+  }, [billing, appMode]);
 
   useEffect(() => {
     if (authStatus === 'AUTHORIZED' && auth.currentUser) {
@@ -2251,6 +2287,12 @@ export default function App() {
     ); 
   }
 
+  const billingPanel = auth.currentUser?.emailVerified && (
+    <BillingPanel user={auth.currentUser} status={billing} legacy={hasPriorAccess}
+      returnMessage={billingMessage} retry={refreshBilling}
+      onChange={next => { accessRequest.current++; setBilling(next); setBillingMessage(''); }} />
+  );
+
   const profileWarning = profileError && auth.currentUser?.uid === profileError.uid && (
     <div role="alert" className="relative z-10 rounded-xl bg-amber-50 p-4 text-sm text-amber-950 text-center print:hidden">
       <p>{profileError.text}</p>
@@ -2298,7 +2340,7 @@ export default function App() {
                  {legalModal === 'PRIVACY' && (
                    <>
                      <p>Στο ExoMatch PRO σεβόμαστε απόλυτα την ιδιωτικότητα. Συλλέγουμε μόνο τα απαραίτητα στοιχεία για τη λειτουργία του λογαριασμού σας (Email και Κρυπτογραφημένο Password).</p>
-                     <p>Οι πληρωμές διεκπεραιώνονται μέσω <strong className="text-slate-900">Stripe</strong>. Δεν αποθηκεύουμε στοιχεία καρτών.</p>
+                     <p>Οι πληρωμές διεκπεραιώνονται μέσω <strong className="text-slate-900">Viva.com</strong>. Δεν αποθηκεύουμε στοιχεία καρτών.</p>
                      <div className="p-6 rounded-2xl bg-teal/5 border border-teal/20 text-teal">
                         <p className="font-bold uppercase tracking-widest text-[10px] mb-2">Σημαντικη Ενημερωση:</p>
                         Τα αρχεία και τα δεδομένα οφειλετών επεξεργάζονται <strong className="text-slate-900">τοπικά</strong>. Το ExoMatch PRO <strong className="text-slate-900">ΔΕΝ</strong> αποθηκεύει και <strong className="text-slate-900">ΔΕΝ</strong> έχει πρόσβαση σε κανένα αρχείο πελάτη σας.
@@ -2906,41 +2948,27 @@ export default function App() {
 
       {appMode === 'APP' && (authStatus === 'PAYWALL' || authStatus === 'AUTHORIZED') && profileWarning}
 
+      {appMode === 'APP' && authStatus === 'AUTHORIZED' && billingOpen && (
+        <div role="dialog" aria-modal="true" aria-label="Διαχείριση συνδρομής" className="fixed inset-0 z-[120] overflow-y-auto bg-slate-950/85 px-4 py-10">
+          <div className="mx-auto max-w-3xl rounded-3xl bg-[#0a1d37] p-6 text-white shadow-2xl">
+            <div className="mb-6 flex items-center justify-between">
+              <h2 className="text-xl font-bold">Συνδρομή ExoMatch</h2>
+              <button aria-label="Κλείσιμο" onClick={() => setBillingOpen(false)} className="p-2"><X /></button>
+            </div>
+            {billingPanel}
+          </div>
+        </div>
+      )}
+
       {/* 5. PAYWALL */}
       {appMode === 'APP' && authStatus === 'PAYWALL' && (
         <div className="min-h-screen bg-[#050b18] flex flex-col items-center justify-center p-4 relative overflow-hidden">
   <BackgroundWatermark />
-  <div className="w-full max-w-4xl glass-card rounded-[3rem] shadow-2xl overflow-hidden text-center p-12 relative z-10 glow-teal">
+  <div className="w-full max-w-4xl glass-card rounded-[3rem] shadow-2xl overflow-hidden text-center p-5 sm:p-12 relative z-10 glow-teal">
     <ExoMatchLogo className="h-24 mx-auto mb-8" />
-    <h2 className="text-4xl font-sans font-bold text-white mb-4">Ενεργοποίηση Συνδρομής</h2>
+    <h2 className="text-4xl font-sans font-bold text-white mb-4">Συνδρομή ExoMatch</h2>
     
-    {window !== window.top && (
-      <div className="mb-8 bg-rose-500/10 border border-rose-500/50 rounded-2xl p-4 flex items-start gap-3 text-left">
-        <AlertCircle className="w-6 h-6 text-rose-400 shrink-0 mt-0.5" />
-        <div>
-          <h4 className="text-rose-400 font-bold text-sm mb-1">Προσοχή: Εκτελείτε την εφαρμογή σε προεπισκόπηση (iframe)</h4>
-          <p className="text-rose-300/80 text-xs leading-relaxed">
-            Το Stripe δεν επιτρέπει πληρωμές μέσα σε iframe για λόγους ασφαλείας. Το κουμπί πληρωμής ενδέχεται να μην λειτουργεί. 
-            Παρακαλώ <strong>ανοίξτε την εφαρμογή σε νέα καρτέλα</strong> για να προχωρήσετε στην πληρωμή.
-          </p>
-        </div>
-      </div>
-    )}
-
-    <p className="text-slate-400 font-medium mb-12 bg-white/5 inline-block px-8 py-3 rounded-full border border-white/10 shadow-inner">
-      Επιλέξτε το <strong className="text-white">Basic (εως 5 υποθέσεις/μήνα)</strong> ή το <strong className="text-teal">Pro (Απεριόριστες)</strong>.
-    </p>
-
-    <div className="w-full min-h-[500px] bg-white rounded-[2rem] p-4 shadow-2xl">
-      <stripe-pricing-table
-        pricing-table-id={import.meta.env.VITE_STRIPE_PRICING_TABLE_ID || ""}
-        publishable-key={import.meta.env.VITE_STRIPE_PUBLIC_KEY || ""}
-        client-reference-id={auth.currentUser?.uid || ""}
-        customer-email={auth.currentUser?.email || ""}
-      >
-      </stripe-pricing-table>
-    </div>
-            
+    {billingPanel}
             <button onClick={handleLogout} className="mt-12 text-slate-500 hover:text-teal flex items-center gap-2 mx-auto font-black uppercase tracking-widest text-xs transition-colors">
               <LogOut className="w-4 h-4"/> Αποσυνδεση Λογαριασμου
             </button>
@@ -3024,7 +3052,7 @@ export default function App() {
               <button onClick={() => setCurrentView('DASHBOARD')} className={`w-full flex items-center gap-3 px-4 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all ${currentView === 'DASHBOARD' ? 'bg-[#0a1d37] text-white shadow-xl shadow-blue-900/20' : 'text-slate-600 hover:bg-blue-50/80'}`}><LayoutDashboard className="w-4 h-4" /> {t.dashboard}</button>
               <button onClick={() => setCurrentView('TUTORIAL')} className={`w-full flex items-center gap-3 px-4 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all ${currentView === 'TUTORIAL' ? 'bg-[#0a1d37] text-white shadow-xl shadow-blue-900/20' : 'text-slate-600 hover:bg-blue-50/80'}`}><BookOpen className="w-4 h-4" /> {t.tutorial}</button>
               <button onClick={() => setCurrentView('SETTINGS')} className={`w-full flex items-center gap-3 px-4 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all ${currentView === 'SETTINGS' ? 'bg-[#0a1d37] text-white shadow-xl shadow-blue-900/20' : 'text-slate-600 hover:bg-blue-50/80'}`}><Settings className="w-4 h-4" /> {t.settings}</button>
-              <a href="https://billing.stripe.com/p/login/00w28sa6H8b48YI6O09k400" target="_blank" rel="noopener noreferrer" className="w-full flex items-center gap-3 px-4 py-4 text-slate-600 hover:bg-blue-50/80 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all"><CreditCard className="w-4 h-4" /> {t.subscription}</a>
+              <button type="button" onClick={() => setBillingOpen(true)} className="w-full flex items-center gap-3 px-4 py-4 text-slate-600 hover:bg-blue-50/80 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all"><CreditCard className="w-4 h-4" /> {t.subscription}</button>
             </nav>
             <div className="pt-4 border-t border-slate-200/50">
               <div className="flex items-center justify-between px-2">
@@ -3035,6 +3063,7 @@ export default function App() {
           </aside>
 
           <main className="flex-1 p-8 md:p-12 overflow-y-auto pb-20 relative z-10">
+            <button type="button" className="mb-5 flex items-center gap-2 font-bold md:hidden" onClick={() => setBillingOpen(true)}><CreditCard className="w-5 h-5" /> Συνδρομή</button>
             {currentView === 'DASHBOARD' && (
               <>
                 <header className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-10 gap-4">
@@ -3046,14 +3075,14 @@ export default function App() {
                     {userPlan === 'BASIC' && currentUser !== 'info@bizboost.gr' && (
                       <div className="flex flex-col items-end">
                         <span className="text-xs font-bold text-slate-500 bg-white px-3 py-1.5 rounded-full shadow-sm border border-blue-100 mb-1">
-                          Υποθέσεις: <span className={usageCount >= 10 ? 'text-rose-600' : 'text-blue-600'}>{usageCount} / 10</span>
+                          Υποθέσεις: <span className={usageCount >= 5 ? 'text-rose-600' : 'text-blue-600'}>{usageCount} / 5</span>
                         </span>
-                        {usageCount >= 8 && <span className="text-[10px] text-amber-600 font-bold">Πλησιάζετε το όριο!</span>}
+                        {usageCount >= 4 && usageCount < 5 && <span className="text-[10px] text-amber-600 font-bold">Πλησιάζετε το όριο!</span>}
                       </div>
                     )}
                     <button onClick={() => {
                         if (currentUser !== 'info@bizboost.gr' && userPlan === 'BASIC' && usageCount >= 5) {
-                           alert("Έχετε φτάσει το μηνιαίο όριο των 5 υποθέσεων του Basic πλάνου.\n\nΠαρακαλώ αναβαθμίστε σε PRO από το μενού 'Συνδρομή'.");
+                           alert("Έχετε φτάσει το μηνιαίο όριο των 5 υποθέσεων του Basic πλάνου.\n\nΓια αλλαγή πλάνου, επικοινωνήστε με την υποστήριξη από το μενού 'Συνδρομή'.");
                         } else { setIsModalOpen(true); }
                     }} className="bg-teal-600 hover:bg-teal-700 text-white px-6 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest flex items-center gap-2 shadow-xl shadow-teal-600/20 transition-all transform hover:-translate-y-1"><Plus className="w-5 h-5" /> {t.newCase}</button>
                   </div>

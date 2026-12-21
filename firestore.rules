@@ -115,18 +115,23 @@ service cloud.firestore {
       );
     }
 
-    // Stripe Extension Rules
+    // Billing documents are only accessible through the server using Admin SDK.
+    match /vivaBilling/{document=**} {
+      allow read, write: if false;
+    }
+
+    // Legacy customer history is read-only. No new checkout sessions.
     match /customers/{uid} {
-      allow read: if request.auth.uid == uid;
+      allow read: if hasVerifiedEmail() && isOwner(uid);
       
       match /checkout_sessions/{id} {
-        allow read, write: if request.auth.uid == uid;
+        allow read: if hasVerifiedEmail() && isOwner(uid);
       }
       match /subscriptions/{id} {
-        allow read: if request.auth.uid == uid;
+        allow read: if hasVerifiedEmail() && isOwner(uid);
       }
       match /payments/{id} {
-        allow read: if request.auth.uid == uid;
+        allow read: if hasVerifiedEmail() && isOwner(uid);
       }
     }
 
