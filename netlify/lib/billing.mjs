@@ -24,7 +24,7 @@ export function createBilling({ scope, viva, environment, now = Date.now, hasLeg
   async function status(uid) {
     const sub = (await subRef(uid).get()).data();
     const active = isPlan(sub?.plan) && sub.until > now();
-    const pending = !!sub?.pendingRenewal || (!!sub?.opening && sub.opening.until > now() && !sub.opening.orderCode);
+    const pending = (!active && sub?.autoRenew === true && !sub.review) || !!sub?.pendingRenewal || (!!sub?.opening && sub.opening.until > now() && !sub.opening.orderCode);
     const review = !!sub?.review;
     return {
       environment, active, plan: isPlan(sub?.plan) ? sub.plan : null,

@@ -104,7 +104,7 @@ function fixture({ legacy = false, environment = 'demo' } = {}) {
   return {
     ...b, scope, viva, orders, charges, payments,
     setTime: ms => { time = ms; },
-    run: () => runRenewals({ scope, viva, now, settle: b.settle }),
+    run: () => runRenewals({ scope, viva, now, canRenew: async () => true, settle: b.settle }),
     async start(patch = {}) {
       await b.checkout(uid, body);
       return sale(orders[0], patch);

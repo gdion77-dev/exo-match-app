@@ -53,6 +53,15 @@ export async function connect(config) {
   }
   const billing = createBilling({ scope, viva, environment: config.environment, hasLegacy });
   const auth = getAuth(app);
-  cached = { scope, viva, billing, verify: token => auth.verifyIdToken(token, true) };
+  async function canRenew(uid) {
+    try {
+      const account = await auth.getUser(uid);
+      return account.emailVerified === true && !account.disabled && !(await hasLegacy(uid));
+    } catch (error) {
+      if (error?.code === 'auth/user-not-found') return false;
+      throw error; // No charge if the account check is unavailable.
+    }
+  }
+  cached = { scope, viva, billing, canRenew, verify: token => auth.verifyIdToken(token, true) };
   return cached;
 }

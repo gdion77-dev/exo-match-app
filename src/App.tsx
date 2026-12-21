@@ -325,6 +325,8 @@ const fuzzyMatchStrings = (s1: string, s2: string) => {
 
 export default function App() {
   const returning = useRef(/^\/viva\/(success|failure)\/?$/.test(location.pathname) ? new URL(location.href) : null);
+  const returnOwner = useRef<string | null>(null);
+  const automaticChecks = useRef(0);
   const [appMode, setAppMode] = useState<'LANDING' | 'APP'>(returning.current ? 'APP' : 'LANDING');
   useEffect(() => {
     if (returning.current) history.replaceState(null, '', '/');
@@ -470,7 +472,9 @@ export default function App() {
       }
     }
     if (!current()) return;
+    if (returnOwner.current && returnOwner.current !== user.uid) returning.current = null;
     const callback = returning.current;
+    if (callback) returnOwner.current = user.uid;
     let message = '';
     let status: BillingStatus | null = null;
     if (callback) {
@@ -489,7 +493,12 @@ export default function App() {
     }
     if (!current() || !user.emailVerified) return;
     if (callback) {
-      returning.current = null;
+      // A success redirect can precede the provider's final confirmation.
+      const awaiting = !status?.active && !status?.review && callback.pathname.startsWith('/viva/success') &&
+        /^\d{16}$/.test(callback.searchParams.get('s') ?? '') &&
+        /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(callback.searchParams.get('t') ?? '');
+      if (!awaiting || status?.environment === 'off') returning.current = null;
+      if (returning.current && status) status = { ...status, pending: true, canCheckout: false };
       message = status?.active
         ? (status.environment === 'demo' ? 'Η δοκιμαστική συνδρομή είναι ενεργή.' : 'Η συνδρομή είναι ενεργή.')
         : 'Η πληρωμή δεν έχει επιβεβαιωθεί. Αν έγινε χρέωση, ελέγξτε ξανά τη συνδρομή σας πριν επιχειρήσετε νέα πληρωμή.';
@@ -514,6 +523,11 @@ export default function App() {
     if (appMode === 'LANDING') return; 
     const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
       accessRequest.current++;
+      automaticChecks.current = 0;
+      if (!user && returnOwner.current) {
+        returning.current = null;
+        returnOwner.current = null;
+      }
       setBilling(null);
       setHasPriorAccess(false);
       setBillingMessage('');
@@ -541,7 +555,18 @@ export default function App() {
     if (user?.emailVerified) void checkUserAccess(user);
   };
   useEffect(() => {
-    if (appMode !== 'APP' || !billing?.active || !billing.until) return;
+    if (appMode !== 'APP' || !billing) return;
+    if (!billing.active && !billing.review && (billing.pending || billing.autoRenew)) {
+      // Retry verification only. The scheduled job can be several minutes away.
+      if (automaticChecks.current >= 14) return;
+      const timer = window.setTimeout(() => {
+        automaticChecks.current++;
+        refreshBilling();
+      }, automaticChecks.current < 2 ? 5000 : 30000);
+      return () => window.clearTimeout(timer);
+    }
+    automaticChecks.current = 0;
+    if (!billing.active || !billing.until) return;
     // Browser timers cannot safely represent an entire calendar month.
     const timer = window.setTimeout(refreshBilling, Math.min(24 * 3600_000, Math.max(1000, billing.until - Date.now() + 1000)));
     return () => window.clearTimeout(timer);

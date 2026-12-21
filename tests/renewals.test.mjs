@@ -59,7 +59,7 @@ function fixture(...subscriptions) {
     },
   };
   const run = (options = {}) => runRenewals({
-    scope, now: () => now,
+    scope, now: () => now, canRenew: async () => true,
     viva: { async chargeRecurring(order) { charges.push(order); return { transactionId: randomUUID() }; } },
     settle: async data => { settlements.push(data); },
     ...options,
@@ -178,4 +178,12 @@ test('only due subscriptions are charged, oldest first under a batch limit', asy
   assert.equal((await f.run()).settled, 1);
   assert.equal(f.charges.length, 2);
   assert.equal(f.charges[1].amountCents, 1990);
+});
+
+test('renewal requires an eligible verified account and fails safely on unavailable checks', async () => {
+  const f = fixture(subscription());
+  await assert.rejects(f.run({ canRenew: null }), /unavailable/);
+  assert.equal((await f.run({ canRenew: async () => { throw new Error('offline'); } })).failed, 1);
+  assert.equal((await f.run({ canRenew: async () => false })).review, 1);
+  assert.equal(f.charges.length + f.attempts.size, 0);
 });

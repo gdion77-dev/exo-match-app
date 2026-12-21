@@ -16,7 +16,8 @@ function eligible(sub, uid, now) {
 
 // The committed reservation is the cutoff for cancelling this particular charge.
 // Firestore may run the callback repeatedly. Never contact Viva inside it.
-async function reserve(scope, ref, now, deadline) {
+async function reserve(scope, ref, now, deadline, canRenew) {
+  const accountEligible = await canRenew(ref.id);
   const reference = randomUUID();
   const attempt = scope.collection('attempts').doc(reference);
   return scope.firestore.runTransaction(async tx => {
@@ -29,7 +30,7 @@ async function reserve(scope, ref, now, deadline) {
     }
     // Missing consent, a changed price, a previous unresolved payment or an
     // overdue backlog require review. Do not silently collect arrears.
-    if (!eligible(sub, ref.id, at)) {
+    if (accountEligible !== true || !eligible(sub, ref.id, at)) {
       tx.update(ref, { dueAt: null, review: true });
       return 'review';
     }
@@ -44,8 +45,8 @@ async function reserve(scope, ref, now, deadline) {
   }, { maxAttempts: 3 });
 }
 
-async function renew({ scope, viva, settle, now, deadline }, ref) {
-  const reserved = await reserve(scope, ref, now, deadline);
+async function renew({ scope, viva, settle, canRenew, now, deadline }, ref) {
+  const reserved = await reserve(scope, ref, now, deadline, canRenew);
   if (typeof reserved === 'string') return reserved;
   const { attempt, order } = reserved;
   const { reference, initialTransactionId, amountCents } = order;
@@ -80,8 +81,8 @@ async function renew({ scope, viva, settle, now, deadline }, ref) {
   }
 }
 
-export async function runRenewals({ scope, viva, settle, now = Date.now, limit = 20 }) {
-  if (typeof settle !== 'function' || typeof viva?.chargeRecurring !== 'function') {
+export async function runRenewals({ scope, viva, settle, canRenew, now = Date.now, limit = 20 }) {
+  if (typeof canRenew !== 'function' || typeof settle !== 'function' || typeof viva?.chargeRecurring !== 'function') {
     throw new Error('Renewal processing unavailable');
   }
   // Leave most of the scheduled invocation for in-flight payment verification.
@@ -97,7 +98,7 @@ export async function runRenewals({ scope, viva, settle, now = Date.now, limit =
       if (item.done) return;
       result.processed++;
       try {
-        const status = await renew({ scope, viva, settle, now, deadline }, item.value.ref);
+        const status = await renew({ scope, viva, settle, canRenew, now, deadline }, item.value.ref);
         result[status]++;
       } catch {
         // An unavailable subscription must not interrupt unrelated renewals.

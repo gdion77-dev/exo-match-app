@@ -57,3 +57,41 @@ test('payment paths contain no automated invoicing connection or former checkout
   }
   for (const file of files) assert.doesNotMatch(read(file), /prosvasis|s1cloud|saldoc|stripe|['"]invoices['"]/i, file);
 });
+
+for (const prefix of ['', 'exo-match-app/']) {
+  test((prefix || 'root') + ' waits for confirmation, rechecks pending callbacks and never grants demo access', async () => {
+    const app = read(prefix + 'src/App.tsx');
+    const logic = app.slice(app.indexOf('  const checkUserAccess ='), app.indexOf('  useEffect(() => {\n    if (appMode === \'LANDING\')'));
+    const user = { uid: 'user', emailVerified: true, email: 'user@example.test' };
+    const observed = [];
+    let status, access;
+    const values = {
+      auth: { currentUser: user }, accessRequest: {current: 0}, returnOwner: {current:null},
+      returning: {current:new URL('https://preview.example.test/viva/success?s=1111111111111111&t=11111111-2222-3333-4444-555555555555')},
+      doc: () => ({}), db: {}, getDoc: async () => ({ data: () => ({}), exists: () => false }),
+      collection: () => ({}), query: () => ({}), where: () => ({}), getDocsFromServer: async () => ({empty:true}),
+      billingRequest: async (_, { action }) => {
+        observed.push(action);
+        if (observed.length === 1) throw new Error('pending');
+        if (observed.length === 2) return { environment:'demo', active:false, canCheckout:true };
+        return { environment: observed.length === 3 ? 'demo' : 'live', active:true, plan:'PRO', canCheckout:false };
+      },
+      setBilling: s => {status = s;}, setAuthStatus: s => {access = s;},
+      setCurrentUser(){}, setBillingMessage(){}, setBillingOpen(){}, setHasPriorAccess(){}, setUserPlan(){}, setUsageCount(){},
+    };
+    const run = new Function(...Object.keys(values), stripTypeScriptTypes(logic) + '\nreturn checkUserAccess;')(...Object.values(values));
+    await run(user);
+    assert.equal(access, 'PAYWALL');
+    assert.equal(status.pending, true);
+    assert.equal(status.canCheckout, false);
+    await run(user);
+    assert.equal(access, 'PAYWALL');
+    assert.equal(status.environment, 'demo');
+    assert.equal(values.returning.current, null);
+    await run(user);
+    assert.equal(access, 'AUTHORIZED');
+    assert.deepEqual(observed, ['confirm','status','confirm','status']);
+    await run({ ...user, emailVerified:false });
+    assert.equal(access, 'UNVERIFIED_EMAIL');
+  });
+}
