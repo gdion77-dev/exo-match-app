@@ -2315,7 +2315,7 @@ export default function App() {
 
   const billingPanel = auth.currentUser?.emailVerified && (
     <BillingPanel user={auth.currentUser} status={billing} legacy={hasPriorAccess}
-      returnMessage={billingMessage} retry={refreshBilling}
+      returnMessage={billingMessage} retry={refreshBilling} openPolicy={setLegalModal}
       onChange={next => { accessRequest.current++; setBilling(next); setBillingMessage(''); }} />
   );
 
@@ -2343,11 +2343,11 @@ export default function App() {
       {showIntro && <MotionIntro onComplete={() => setShowIntro(false)} />}
       {/* 1. MODALS ΝΟΜΙΚΩΝ ΚΕΙΜΕΝΩΝ */}
       {legalModal !== 'NONE' && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+        <div role="dialog" aria-modal="true" aria-labelledby="policy-title" className="fixed inset-0 z-[150] flex items-center justify-center p-4">
            <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-md" onClick={() => setLegalModal('NONE')} />
            <div className="glass-card-light rounded-[2.5rem] shadow-2xl w-full max-w-3xl relative z-10 overflow-hidden border border-slate-200 flex flex-col max-h-[85vh] glow-teal">
               <div className="flex justify-between items-center p-8 border-b border-slate-200 bg-slate-50">
-                 <h3 className="font-sans font-bold text-2xl text-slate-900 flex items-center gap-3">
+                 <h3 id="policy-title" className="font-sans font-bold text-2xl text-slate-900 flex items-center gap-3">
                     <ShieldCheck className="text-teal w-8 h-8"/>
                     {legalModal === 'TOS' && "Όροι Χρήσης"}
                     {legalModal === 'PRIVACY' && "Πολιτική Απορρήτου"}
@@ -2359,17 +2359,25 @@ export default function App() {
                  {legalModal === 'TOS' && (
                    <>
                      <p>Η πλατφόρμα <strong className="text-slate-900">ExoMatch PRO</strong> παρέχεται ως εργαλείο λογισμικού (SaaS) για την υποβοήθηση επαγγελματιών στη διαδικασία του Εξωδικαστικού Μηχανισμού.</p>
-                     <p>Η εφαρμογή λειτουργεί αποκλειστικά ως <span className="text-teal font-bold uppercase tracking-widest text-[10px]">Local Processing</span> εργαλείο στον περιηγητή σας. Ο χρήστης παραμένει ο αποκλειστικός <strong className="text-slate-900">'Υπεύθυνος Επεξεργασίας' (Data Controller)</strong>.</p>
+                     <p>Η ανάλυση γίνεται στον περιηγητή σας. Τα στοιχεία των φακέλων αποθηκεύονται στο Cloud Firestore για να μπορείτε να τους ανοίξετε ξανά. Ο χρήστης παραμένει ο αποκλειστικός <strong className="text-slate-900">'Υπεύθυνος Επεξεργασίας' (Data Controller)</strong>.</p>
                      <p>Το ExoMatch PRO δεν φέρει καμία ευθύνη για την ορθότητα των αποτελεσμάτων, τα οποία ο επαγγελματίας οφείλει να ελέγχει πριν την υποβολή.</p>
+                     <h4 className="text-base font-bold text-slate-900">Συνδρομή και ενεργοποίηση</h4>
+                     <p>Η υπηρεσία παρέχεται ηλεκτρονικά. Η πρόσβαση ενεργοποιείται στον λογαριασμό σας μόλις το ExoMatch επιβεβαιώσει την πληρωμή με τη Viva.com. Δεν αποστέλλεται φυσικό προϊόν. Αν η κάρτα σας έχει χρεωθεί αλλά δεν έχετε πρόσβαση, επικοινωνήστε μαζί μας πριν επαναλάβετε την πληρωμή.</p>
+                     <p>Το Basic κοστίζει 19,90 € για έως 5 νέες υποθέσεις ανά ημερολογιακό μήνα. Το Pro κοστίζει 39,90 € για απεριόριστες υποθέσεις. Οι τιμές είναι μηνιαίες και περιλαμβάνουν ΦΠΑ. Το παραστατικό εκδίδεται από την επιχείρηση.</p>
+                     <p>Με τη ρητή συγκατάθεσή σας και εφόσον το υποστηρίζει η κάρτα σας, η Viva.com χρεώνει αυτόματα το ποσό του πλάνου κάθε μήνα. Η ημερομηνία υπολογίζεται με βάση την ενεργοποίηση σε ώρα UTC. Αν η αντίστοιχη ημέρα δεν υπάρχει σε κάποιον μήνα, η χρέωση προγραμματίζεται για την τελευταία ημέρα του.</p>
+                     <h4 className="text-base font-bold text-slate-900">Ακύρωση και επιστροφές</h4>
+                     <p>Πριν από την επόμενη χρέωση επιλέξτε «Συνδρομή» και «Διακοπή αυτόματης ανανέωσης» και επιβεβαιώστε την επιλογή σας. Η διακοπή αποτρέπει τις επόμενες χρεώσεις. Τυχόν χρέωση που έχει ήδη ξεκινήσει μπορεί να ολοκληρωθεί. Η πρόσβαση διατηρείται μέχρι τη λήξη της πληρωμένης περιόδου.</p>
+                     <p>Για το υπόλοιπο της τρέχουσας μηνιαίας περιόδου δεν γίνεται αναλογική επιστροφή. Εξαιρούνται οι εσφαλμένες χρεώσεις και οι επιστροφές που προβλέπει υποχρεωτικά η νομοθεσία. Τυχόν υποχρεωτικά δικαιώματά σας διατηρούνται.</p>
+                     <p>Για υποστήριξη ή αίτημα επιστροφής γράψτε στο <a className="font-bold underline" href="mailto:info@bizboost.gr">info@bizboost.gr</a> αναφέροντας την ημερομηνία και το ποσό της συναλλαγής. Μην στείλετε στοιχεία κάρτας ή κωδικούς.</p>
                    </>
                  )}
                  {legalModal === 'PRIVACY' && (
                    <>
-                     <p>Στο ExoMatch PRO σεβόμαστε απόλυτα την ιδιωτικότητα. Συλλέγουμε μόνο τα απαραίτητα στοιχεία για τη λειτουργία του λογαριασμού σας (Email και Κρυπτογραφημένο Password).</p>
-                     <p>Οι πληρωμές διεκπεραιώνονται μέσω <strong className="text-slate-900">Viva.com</strong>. Δεν αποθηκεύουμε στοιχεία καρτών.</p>
+                     <p>Η σύνδεση και η επιβεβαίωση του email γίνονται μέσω Firebase Authentication. Στο Cloud Firestore αποθηκεύουμε τα στοιχεία προφίλ και επικοινωνίας που δηλώνετε, τα στοιχεία τιμολόγησης εφόσον ζητήσετε τιμολόγιο και τον αριθμό νέων υποθέσεων ανά μήνα.</p>
+                     <p>Οι πληρωμές διεκπεραιώνονται μέσω <strong className="text-slate-900">Viva.com</strong>. Συμπληρώνετε τα στοιχεία της κάρτας μόνο στη σελίδα της Viva.com. Το ExoMatch δεν αποθηκεύει στοιχεία καρτών. Για την ενεργοποίηση, την ανανέωση και τη διακοπή της συνδρομής καταγράφουμε το πλάνο, το ποσό, τη συναίνεση, τις ημερομηνίες, την κατάσταση και τους κωδικούς συναλλαγών που συνδέονται με τον λογαριασμό σας.</p>
                      <div className="p-6 rounded-2xl bg-teal/5 border border-teal/20 text-teal">
-                        <p className="font-bold uppercase tracking-widest text-[10px] mb-2">Σημαντικη Ενημερωση:</p>
-                        Τα αρχεία και τα δεδομένα οφειλετών επεξεργάζονται <strong className="text-slate-900">τοπικά</strong>. Το ExoMatch PRO <strong className="text-slate-900">ΔΕΝ</strong> αποθηκεύει και <strong className="text-slate-900">ΔΕΝ</strong> έχει πρόσβαση σε κανένα αρχείο πελάτη σας.
+                        <p className="font-bold uppercase tracking-widest text-[10px] mb-2">Στοιχεία φακέλων</p>
+                        Η ανάλυση των αρχείων Excel γίνεται στον περιηγητή σας. Το ExoMatch αποθηκεύει στο Cloud Firestore τα στοιχεία του φακέλου, όπως ονοματεπώνυμο, ΑΦΜ και αριθμό αίτησης εφόσον τα εισαγάγετε, καθώς και τις εγγραφές από τα αρχεία και τις αντιστοιχίσεις σας. Η εφαρμογή δεν στέλνει αυτά τα δεδομένα στη Viva.com για την πληρωμή.
                      </div>
                    </>
                  )}
@@ -2378,9 +2386,9 @@ export default function App() {
                      <p>Με τη χρήση της εφαρμογής, συνάπτεται αυτόματα η παρούσα <strong className="text-slate-900">Σύμβαση Επεξεργασίας Δεδομένων</strong>.</p>
                      <p>Το ExoMatch PRO ενεργεί ως <strong className="text-slate-900">'Εκτελών την Επεξεργασία' (Data Processor)</strong>.</p>
                      <ul className="space-y-3 mt-4">
-                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Δεν διατηρούμε αντίγραφα ασφαλείας των αρχείων σας.</li>
-                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Τα δεδομένα ζουν προσωρινά στη μνήμη του Browser (localStorage).</li>
-                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Με τον 'Καθαρισμό Δεδομένων', τα πάντα διαγράφονται οριστικά.</li>
+                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Τα στοιχεία των φακέλων και οι αλλαγές σας αποθηκεύονται στο Cloud Firestore.</li>
+                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Ο περιηγητής θυμάται την προτίμηση προβολής και τον κωδικό του ενεργού φακέλου.</li>
+                        <li className="flex gap-3 items-start"><span className="text-teal font-bold">✓</span> Για να διαγράψετε έναν φάκελο χρησιμοποιήστε τη διαγραφή φακέλου στον πίνακα ελέγχου. Ο καθαρισμός δεδομένων μέσα στον φάκελο δεν τον διαγράφει.</li>
                      </ul>
                    </>
                  )}
@@ -2529,7 +2537,7 @@ export default function App() {
                       "Μηδενικό περιθώριο λάθους με έξυπνο αλγόριθμο.",
                       "Άμεσος υπολογισμός αξιών με ένα κλικ.",
                       "Επαγγελματικά PDF έτοιμα για υποβολή.",
-                      "Πλήρης ασφάλεια δεδομένων (Privacy by Design)."
+                      "Πρόσβαση στους φακέλους με επιβεβαιωμένο λογαριασμό."
                     ].map((item, i) => (
                       <li key={i} className="flex items-start gap-3 text-slate-300">
                         <CheckCircle2 className="w-5 h-5 text-teal shrink-0 mt-0.5" />
@@ -2665,19 +2673,19 @@ export default function App() {
             <div className="max-w-6xl mx-auto px-6">
               <div className="text-center mb-16">
                 <h2 className="text-4xl md:text-5xl font-sans font-bold text-slate-900 mb-4">ΕΠΙΛΕΞΤΕ ΤΟ ΠΛΑΝΟ ΠΟΥ ΣΑΣ ΤΑΙΡΙΑΖΕΙ</h2>
-                <p className="text-slate-600 font-medium text-lg">Ξεκινήστε σήμερα και κερδίστε εκατοντάδες χαμένες εργατοώρες.</p>
+                <p className="text-slate-600 font-medium text-lg">Οι τιμές περιλαμβάνουν ΦΠΑ. Η μηνιαία ανανέωση γίνεται με τη συγκατάθεσή σας.</p>
               </div>
 
               <div className="grid md:grid-cols-2 gap-8 max-w-4xl mx-auto">
                 <div className="bg-[#0a1d37] rounded-[2.5rem] p-10 border border-white/10 flex flex-col text-white shadow-xl">
                   <h3 className="text-2xl font-sans font-bold mb-2">Basic</h3>
                   <p className="text-slate-400 text-sm mb-6">Ιδανικό για μικρά γραφεία.</p>
-                  <div className="mb-6"><span className="text-5xl font-black">19,90€</span><span className="text-slate-400">/μηνα</span></div>
+                  <div className="mb-6"><span className="text-5xl font-black">19,90€</span><span className="text-slate-400"> / μήνα</span></div>
                   <ul className="space-y-4 mb-8 flex-1 text-slate-300">
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>εως <strong>5 υποθέσεις</strong> τον μήνα</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Αυτόματη ταύτιση Ε9 & Βαρών</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Εξαγωγή PDF Αναφορών</span></li>
-                    <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>100% GDPR Compliant</span></li>
+                    <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Πρόσβαση με επιβεβαιωμένο email</span></li>
                   </ul>
                   <button onClick={() => setAppMode('APP')} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-5 rounded-2xl text-sm font-black uppercase tracking-widest transition-all shadow-xl transform hover:-translate-y-1">ΞΕΚΙΝΗΣΤΕ ΜΕ BASIC</button>
                 </div>
@@ -2686,12 +2694,12 @@ export default function App() {
                   <div className="absolute top-0 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-teal text-white px-6 py-1.5 rounded-full text-xs font-black uppercase tracking-widest">Προτεινομενο</div>
                   <h3 className="text-2xl font-sans font-bold mb-2">Pro</h3>
                   <p className="text-slate-400 text-sm mb-6 font-medium">Για γραφεία με μεγάλο όγκο υποθέσεων.</p>
-                  <div className="mb-6"><span className="text-5xl font-black">39,90€</span><span className="text-teal font-bold ml-1">/μηνα</span></div>
+                  <div className="mb-6"><span className="text-5xl font-black">39,90€</span><span className="text-teal font-bold ml-1"> / μήνα</span></div>
                   <ul className="space-y-4 mb-8 flex-1 text-slate-300 font-medium">
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span><strong>Απεριόριστες</strong> υποθέσεις</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Αυτόματη ταύτιση Ε9 & Βαρών</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Εξαγωγή PDF Αναφορών</span></li>
-                    <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>100% GDPR Compliant</span></li>
+                    <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Πρόσβαση με επιβεβαιωμένο email</span></li>
                     <li className="flex items-center gap-3"><CheckCircle2 className="w-5 h-5 text-teal"/> <span>Άμεση υποστήριξη (Priority Support)</span></li>
                   </ul>
                   <button onClick={() => setAppMode('APP')} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-5 rounded-2xl text-sm font-black uppercase tracking-widest transition-all shadow-2xl shadow-emerald-600/20 transform hover:-translate-y-1">ΑΝΑΒΑΘΜΙΣΤΕ ΣΕ PRO</button>
@@ -2705,8 +2713,8 @@ export default function App() {
                <div className="w-20 h-20 rounded-3xl bg-teal/20 flex items-center justify-center text-teal mx-auto mb-8 glow-teal">
                  <ShieldCheck className="w-10 h-10" />
                </div>
-              <h2 className="text-4xl md:text-5xl font-sans font-bold text-slate-900 mb-6">Απόλυτη Προστασία & Συμμόρφωση με τον GDPR</h2>
-              <p className="text-slate-600 mb-10 text-lg leading-relaxed">Γνωρίζουμε πόσο ευαίσθητα είναι τα δεδομένα των πελατών σας. Γι' αυτό το ExoMatch PRO χτίστηκε με την αρχή <strong>Privacy by Design</strong>. Ο αλγόριθμος εκτελείται αποκλειστικά στον περιηγητή σας (Browser). <strong>Τα Excel, τα ΑΦΜ και οι οφειλές ΔΕΝ αποθηκεύονται και ΔΕΝ διαβιβάζονται ποτέ στους servers μας.</strong></p>
+              <h2 className="text-4xl md:text-5xl font-sans font-bold text-slate-900 mb-6">Πώς αποθηκεύονται οι υποθέσεις σας</h2>
+              <p className="text-slate-600 mb-10 text-lg leading-relaxed">Η ανάλυση γίνεται στον περιηγητή σας. Τα στοιχεία των φακέλων και οι εγγραφές που εισάγετε αποθηκεύονται στο Cloud Firestore για να συνεχίσετε την εργασία σας όταν συνδεθείτε ξανά. <button type="button" className="font-bold underline underline-offset-4" onClick={() => setLegalModal('PRIVACY')}>Πολιτική απορρήτου</button></p>
             </div>
           </section>
 

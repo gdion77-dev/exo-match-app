@@ -11,12 +11,12 @@ const demo = {
   VIVA_ENV: 'demo', BILLING_ORIGIN: origin, BILLING_FIREBASE_PROJECT_ID: 'isolated-demo',
   BILLING_DATABASE_ID: '(default)', BILLING_FIREBASE_CREDENTIALS: 'mock-credentials',
   VIVA_MERCHANT_ID: merchant, VIVA_SOURCE_CODE: '1234', VIVA_CLIENT_ID: 'test-client',
-  VIVA_API_KEY: 'mock-api-key', VIVA_CLIENT_SECRET: 'mock-secret', VIVA_WEBHOOK_KEY: 'mock-challenge',
+  VIVA_API_KEY: 'mock-api-key', VIVA_CLIENT_SECRET: 'mock-secret',
   VIVA_RENEWALS_ENABLED: 'true',
 };
 const live = { ...demo, VIVA_ENV: 'live', VIVA_LIVE_ENABLED: 'true',
   BILLING_ORIGIN: 'https://match.exosuite.gr', BILLING_FIREBASE_PROJECT_ID: 'exomatch-pro' };
-const preview = { deploy: { context: 'deploy-preview', published: false } };
+const preview = { ip: '20.50.240.57', deploy: { context: 'deploy-preview', published: false } };
 const published = { deploy: { context: 'production', published: true } };
 const user = { uid: 'owner', email_verified: true, email: 'account@example.org' };
 const checkout = { action: 'checkout', plan: 'BASIC', consentVersion: 'monthly-v1', consent: true };
@@ -29,6 +29,7 @@ const event = { EventTypeId: 1796, EventData: {
 // Inject both the Firebase verifier and the billing domain. Requests never leave this process.
 function fixture({ env = demo, context = preview, identity = user } = {}) {
   const calls = [];
+  const challenges = [];
   const billing = Object.fromEntries(['checkout', 'status', 'settle', 'cancel', 'reversal'].map(name =>
     [name, async (...args) => { calls.push([name, ...args]); return { canCheckout: true }; }]));
   const open = async () => ({
@@ -46,13 +47,16 @@ function fixture({ env = demo, context = preview, identity = user } = {}) {
         ...(!hook && { authorization: 'Bearer mock-token', origin: host }), ...headers },
       body: method === 'GET' ? undefined : typeof input === 'string' ? input : JSON.stringify(input),
     });
-    const response = await (hook ? webhook : account)(request, context, env, open);
+    const response = await (hook ? webhook : account)(request, context, env, open, async config => {
+      challenges.push(config.environment);
+      return 'mock-challenge';
+    });
     assert.match(response.headers.get('cache-control'), /no-store/);
     const raw = await response.text();
     assert.doesNotMatch(raw, /mock-(secret|api-key|credentials|token)|rejected-token|customer-data/);
     return { status: response.status, data: JSON.parse(raw) };
   }
-  return { calls, billing, send };
+  return { calls, billing, send, challenges };
 }
 
 test('live mode requires explicit opt-in, the published production deploy, canonical host and matching project', () => {
@@ -63,7 +67,8 @@ test('live mode requires explicit opt-in, the published production deploy, canon
     assert.throws(() => settings(live, context));
   }
   for (const patch of [{ VIVA_LIVE_ENABLED: 'false' }, { BILLING_ORIGIN: origin },
-    { BILLING_FIREBASE_PROJECT_ID: 'isolated-demo' }, { BILLING_DATABASE_ID: '' }]) {
+    { BILLING_FIREBASE_PROJECT_ID: 'isolated-demo' }, { BILLING_DATABASE_ID: '' }, { VIVA_CLIENT_ID: '' }, { VIVA_CLIENT_SECRET: '' },
+    { VIVA_API_KEY: '' }, { VIVA_SOURCE_CODE: 'Default' }]) {
     assert.throws(() => settings({ ...live, ...patch }, published));
   }
   for (const patch of [{ BILLING_ORIGIN: live.BILLING_ORIGIN },
@@ -123,19 +128,48 @@ test('the challenge key is available only in the explicit registration window on
   const get = { hook: true, method: 'GET' };
   const closed = await fixture().send(null, get);
   assert.equal(closed.status, 405);
-  assert.ok(!JSON.stringify(closed).includes(demo.VIVA_WEBHOOK_KEY));
+  assert.ok(!JSON.stringify(closed).includes('mock-challenge'));
   const setup = fixture({ env: { ...demo, VIVA_WEBHOOK_SETUP: 'true' } });
-  assert.deepEqual(await setup.send(null, get), { status: 200, data: { Key: demo.VIVA_WEBHOOK_KEY } });
+  assert.deepEqual(await setup.send(null, get), { status: 200, data: { Key: 'mock-challenge' } });
   const foreign = await setup.send(null, { ...get, host: 'https://other.example.org' });
   assert.equal(foreign.status, 404);
-  assert.ok(!JSON.stringify(foreign).includes(demo.VIVA_WEBHOOK_KEY));
+  assert.ok(!JSON.stringify(foreign).includes('mock-challenge'));
   assert.deepEqual(setup.calls, []);
+  assert.deepEqual(setup.challenges, ['demo']);
 });
 
-test('webhooks reject wrong merchants and sources, ignore failed transactions and pass only identifiers for verification', async () => {
+test('webhook access trusts only Netlify client IPs in the correct Viva environment', async () => {
+  const env = { ...live, VIVA_WEBHOOK_SETUP:'true', VIVA_RENEWALS_ENABLED:'false' };
+  const host = live.BILLING_ORIGIN;
+  for (const ip of ['51.138.37.238','40.127.253.112','40.127.253.127','51.105.129.207','20.54.89.16','4.223.76.50','51.12.157.15','::ffff:51.12.157.0']) {
+    const f = fixture({env, context: {...published, ip}});
+    assert.equal((await f.send(null, {hook:true, method:'GET', host})).status, 200);
+    assert.deepEqual(f.challenges, ['live']);
+  }
+  for (const ip of [undefined, '', 'not-an-ip','192.0.2.2','40.127.253.111','40.127.253.128','51.105.129.208','51.12.157.16',preview.ip]) {
+    const f = fixture({env, context: {...published, ip}});
+    const headers = {'x-forwarded-for':'20.54.89.16', 'x-nf-client-connection-ip':'20.54.89.16'};
+    assert.equal((await f.send(null, {hook:true, method:'GET',host,headers})).status, 403);
+    assert.equal((await f.send(event, {hook:true, host,headers})).status, 403);
+    assert.deepEqual([f.challenges, f.calls], [[], []]);
+  }
+});
+
+test('notifications from the same merchant for unrelated apps are acknowledged without touching billing', async () => {
+  const f = fixture();
+  for (const EventTypeId of [1796,1797]) {
+    for (const SourceCode of ['Default','1235', 5678]) {
+      const result = await f.send({EventTypeId, EventData:{ ...event.EventData, SourceCode }}, {hook:true});
+      assert.equal(result.status, 200);
+    }
+  }
+  assert.deepEqual(f.calls, []);
+});
+
+test('webhooks reject wrong merchants and malformed sources, ignore failed transactions and verify identifiers', async () => {
   const f = fixture();
   const post = input => f.send(input, { hook: true });
-  for (const patch of [{ MerchantId: randomUUID() }, { SourceCode: '1235' }, { MerchantId: null }]) {
+  for (const patch of [{ MerchantId: randomUUID() }, { SourceCode: null }, { SourceCode: ['1234'] }, { MerchantId: null }]) {
     assert.equal((await post({ ...event, EventData: { ...event.EventData, ...patch } })).status, 403);
   }
   assert.equal((await post({ ...event, EventTypeId: 1798 })).status, 200);

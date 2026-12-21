@@ -1,5 +1,6 @@
+import { BlockList, isIP } from 'node:net';
 import { BillingError } from './billing.mjs';
-import { parseVivaJson } from './viva.mjs';
+import { parseVivaJson, retrieveWebhookKey } from './viva.mjs';
 import { isId, isOrderCode } from './plans.mjs';
 import { settings, connect } from './runtime.mjs';
 
@@ -64,18 +65,33 @@ export async function account(req, context, env = process.env, open = connect) {
   } catch (error) { return fail(error); }
 }
 
-export async function webhook(req, context, env = process.env, open = connect) {
+// https://developer.viva.com/webhooks-for-payments/#whitelist-the-viva-addresses
+// Only Netlify's connection metadata is trusted. Never use forwarded headers.
+const allowed = { live: new BlockList(), demo: new BlockList() };
+for (const ip of ['51.138.37.238', '20.54.89.16', '4.223.76.50']) allowed.live.addAddress(ip);
+for (const network of ['40.127.253.112', '51.105.129.192', '51.12.157.0']) allowed.live.addSubnet(network, 28);
+for (const ip of ['20.50.240.57', '40.74.20.78', '195.167.87.181', '195.167.87.180', '20.13.195.185', '135.225.16.50']) {
+  allowed.demo.addAddress(ip);
+}
+
+export async function webhook(req, context, env = process.env, open = connect, getKey = retrieveWebhookKey) {
   try {
     const config = settings(env, context);
     if (!config || new URL(req.url).origin !== config.origin) return respond({}, 404);
-    // Viva URL registration challenge only. This key is not proof of a payment.
-    if (req.method === 'GET' && config.setup) return respond({ Key: config.webhookKey });
+    const ip = context?.ip;
+    const version = typeof ip === 'string' && isIP(ip);
+    if (!version || !allowed[config.environment].check(ip, version === 6 ? 'ipv6' : 'ipv4')) return respond({}, 403);
+    // Viva URL verification only. The challenge cannot authorize a payment.
+    if (req.method === 'GET' && config.setup) return respond({ Key: await getKey(config.provider) });
     if (req.method !== 'POST') return respond({}, 405);
     const { EventTypeId: event, EventData: data } = await readJson(req, true);
     if (![1796,1797].includes(event)) return respond({ received: true });
     if (!data || !isId(data.MerchantId) ||
       data.MerchantId.toLowerCase() !== config.provider.merchantId.toLowerCase() ||
-      String(data.SourceCode) !== config.provider.sourceCode) return respond({}, 403);
+      data.SourceCode == null || !['string', 'number'].includes(typeof data.SourceCode)) return respond({}, 403);
+    // The same Viva business also collects for other sites. Acknowledge unrelated
+    // events without touching Firestore or causing another day of retries.
+    if (String(data.SourceCode) !== config.provider.sourceCode) return respond({ received: true });
     const { billing } = await open(config);
     if (event === 1797) {
       await billing.reversal(data.ParentId);

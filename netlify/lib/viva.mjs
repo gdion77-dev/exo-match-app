@@ -76,12 +76,10 @@ function basic(id, secret) {
   return 'Basic ' + Buffer.from(id + ':' + secret, 'utf8').toString('base64');
 }
 
-export function createViva({ environment, clientId, clientSecret, sourceCode, merchantId, apiKey, fetchImpl = fetch }) {
+function createClient({ environment, clientId, clientSecret, fetchImpl = fetch }) {
   requireValue((environment === 'live' || environment === 'demo') &&
-    typeof sourceCode === 'string' && /^\d{4}$/.test(sourceCode) &&
-    [clientId, clientSecret, apiKey].every(s => typeof s === 'string' && /^\S+$/.test(s)) &&
+    [clientId, clientSecret].every(s => typeof s === 'string' && /^\S+$/.test(s)) &&
     !clientId.includes(':') && typeof fetchImpl === 'function', 'VIVA_INVALID_CONFIG');
-  uuid(merchantId);
   const host = hosts[environment];
   let token;
   let expiresAt = 0;
@@ -118,6 +116,33 @@ export function createViva({ environment, clientId, clientSecret, sourceCode, me
     }
     return token;
   }
+
+  // URL registration only. The public challenge never authenticates event POSTs.
+  // The current merchant endpoint uses Smart Checkout OAuth rather than the
+  // deprecated /api/messages/config/token endpoint.
+  async function retrieveWebhookKey() {
+    const authorization = await bearer();
+    const result = await request(host.api + '/acquiring/v1/webhooks/token', authorization);
+    const key = result.key;
+    requireValue(typeof key === 'string' && /^[A-Za-z0-9+/_-]{20,254}={0,2}$/.test(key) &&
+      key !== clientSecret && key !== clientId && 'Bearer ' + key !== authorization,
+      'VIVA_INVALID_WEBHOOK_KEY');
+    return key;
+  }
+
+  return { host, request, bearer, retrieveWebhookKey };
+}
+
+export async function retrieveWebhookKey(config) {
+  return createClient(config).retrieveWebhookKey();
+}
+
+export function createViva(config) {
+  const { sourceCode, merchantId, apiKey } = config;
+  requireValue(typeof sourceCode === 'string' && /^\d{4}$/.test(sourceCode) &&
+    typeof apiKey === 'string' && /^\S+$/.test(apiKey), 'VIVA_INVALID_CONFIG');
+  uuid(merchantId);
+  const { host, request, bearer, retrieveWebhookKey } = createClient(config);
 
   function checkoutUrl(orderCode) {
     return host.checkout + '/web/checkout?ref=' + checkOrderCode(orderCode);
@@ -177,5 +202,5 @@ export function createViva({ environment, clientId, clientSecret, sourceCode, me
     return { transactionId };
   }
 
-  return { checkoutUrl, createOrder, retrieveTransaction, chargeRecurring };
+  return { checkoutUrl, createOrder, retrieveTransaction, chargeRecurring, retrieveWebhookKey };
 }

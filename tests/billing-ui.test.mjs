@@ -95,3 +95,20 @@ for (const prefix of ['', 'exo-match-app/']) {
     assert.equal(access, 'UNVERIFIED_EMAIL');
   });
 }
+
+test('both clients show subscription, refund and storage information before checkout', () => {
+  assert.match(source, /www\.vivapayments\.com\/Content\/img\/logo_wallet-dark\.svg/);
+  assert.match(source, /referrerPolicy="no-referrer"/);
+  assert.match(source, /openPolicy\('TOS'\)/);
+  assert.match(source, /openPolicy\('PRIVACY'\)/);
+  for (const prefix of ['', 'exo-match-app/']) {
+    const app = read(prefix + 'src/App.tsx');
+    assert.match(app, /openPolicy=\{setLegalModal\}/);
+    assert.match(app, /πρόσβαση ενεργοποιείται στον λογαριασμό/);
+    assert.match(app, /διατηρείται μέχρι τη λήξη της πληρωμένης περιόδου/);
+    assert.match(app, /δεν γίνεται αναλογική επιστροφή/);
+    assert.match(app, /εσφαλμένες χρεώσεις και οι επιστροφές που προβλέπει υποχρεωτικά/);
+    assert.match(app, /στοιχεία των φακέλων αποθηκεύονται στο Cloud Firestore/);
+    assert.doesNotMatch(app, /100% GDPR Compliant|τα πάντα διαγράφονται οριστικά|κρυπτογραφημένο password/i);
+  }
+});

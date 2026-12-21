@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createViva, parseVivaJson } from '../netlify/lib/viva.mjs';
+import { createViva, parseVivaJson, retrieveWebhookKey } from '../netlify/lib/viva.mjs';
 
 const config = {
   environment: 'demo', sourceCode: '0123',
@@ -175,4 +175,40 @@ test('live origin selection is explicit and consistent across all mocked endpoin
   assert.deepEqual(calls.map(c => new URL(c.url).hostname), [
     'accounts.vivapayments.com', 'api.vivapayments.com', 'api.vivapayments.com', 'www.vivapayments.com',
   ]);
+});
+
+test('setup challenge uses only Smart Checkout OAuth and returns the isolated webhook key', async () => {
+  const key = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01';
+  const calls = [];
+  const result = await retrieveWebhookKey({
+    environment: 'live', clientId: config.clientId, clientSecret: config.clientSecret,
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, ...opts });
+      return Response.json(calls.length === 1 ? oauth : { key, extra: 'private' });
+    },
+  });
+  assert.equal(result, key);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, 'https://accounts.vivapayments.com/connect/token');
+  assert.equal(calls[1].url, 'https://api.vivapayments.com/acquiring/v1/webhooks/token');
+  assert.equal(calls[1].method, 'GET');
+  assert.equal(calls[1].body, undefined);
+  assert.equal(calls[1].redirect, 'error');
+  assert.equal(calls[1].headers.Authorization, 'Bearer mock.token');
+  const { viva, calls: demoCalls } = fixture([oauth, { key }]);
+  assert.deepEqual(demoCalls, []);
+  assert.equal(await viva.retrieveWebhookKey(), key);
+  assert.equal(demoCalls[1].url, 'https://demo-api.vivapayments.com/acquiring/v1/webhooks/token');
+});
+
+test('setup errors never reveal credentials or fall back to the legacy merchant endpoint', async () => {
+  const secret = 'private'.repeat(6);
+  for (const response of [{}, { key: null }, { key: 12 }, { key: 'short' }, { key: secret },
+    { key: secret + '\n' }, { key: secret + 'token' }, new Response(secret, { status: 401 }),
+    new Error(secret), '{"private":']) {
+    const { viva, calls } = fixture([{ ...oauth, access_token: secret + 'token' }, response],
+      { clientSecret: secret });
+    await assert.rejects(viva.retrieveWebhookKey(), err => /^VIVA_[A-Z_]+$/.test(err.message) && !err.cause);
+    assert.equal(calls.length, 2);
+  }
 });

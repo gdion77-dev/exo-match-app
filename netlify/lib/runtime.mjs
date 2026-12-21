@@ -11,7 +11,8 @@ export function settings(env, context) {
   if ((!live && environment !== 'demo') ||
     !projectId || !env.BILLING_DATABASE_ID || !env.BILLING_FIREBASE_CREDENTIALS ||
     !origin || new URL(origin).origin !== origin || !origin.startsWith('https://') ||
-    !env.VIVA_WEBHOOK_KEY || !env.VIVA_MERCHANT_ID || !env.VIVA_SOURCE_CODE ||
+    !env.VIVA_MERCHANT_ID || !env.VIVA_API_KEY || !env.VIVA_CLIENT_ID || !env.VIVA_CLIENT_SECRET ||
+    !/^\d{4}$/.test(env.VIVA_SOURCE_CODE ?? '') ||
     (live && (env.VIVA_LIVE_ENABLED !== 'true' || context?.deploy?.context !== 'production' ||
       context.deploy.published !== true || origin !== 'https://match.exosuite.gr' ||
       projectId !== 'exomatch-pro')) ||
@@ -22,7 +23,7 @@ export function settings(env, context) {
     environment, origin, projectId, databaseId: env.BILLING_DATABASE_ID,
     credentials: env.BILLING_FIREBASE_CREDENTIALS,
     renewals: env.VIVA_RENEWALS_ENABLED === 'true',
-    webhookKey: env.VIVA_WEBHOOK_KEY, setup: env.VIVA_WEBHOOK_SETUP === 'true',
+    setup: env.VIVA_WEBHOOK_SETUP === 'true',
     provider: {
       environment, merchantId: env.VIVA_MERCHANT_ID, apiKey: env.VIVA_API_KEY,
       sourceCode: env.VIVA_SOURCE_CODE, clientId: env.VIVA_CLIENT_ID, clientSecret: env.VIVA_CLIENT_SECRET,

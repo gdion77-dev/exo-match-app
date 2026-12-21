@@ -85,6 +85,7 @@ type PanelProps = {
   legacy: boolean;
   returnMessage: string;
   retry: () => void;
+  openPolicy: (policy: 'TOS' | 'PRIVACY') => void;
 };
 
 export function BillingPanel(props: PanelProps) {
@@ -92,7 +93,7 @@ export function BillingPanel(props: PanelProps) {
   return <Subscription key={props.user.uid + ':' + props.status?.environment} {...props} />;
 }
 
-function Subscription({ user, status, onChange, legacy, returnMessage, retry }: PanelProps) {
+function Subscription({ user, status, onChange, legacy, returnMessage, retry, openPolicy }: PanelProps) {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [consent, setConsent] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
@@ -159,6 +160,15 @@ function Subscription({ user, status, onChange, legacy, returnMessage, retry }: 
 
   return (
     <section aria-label="Συνδρομή ExoMatch" aria-busy={busy} className="mx-auto max-w-2xl space-y-5 text-left text-sm leading-relaxed text-slate-200">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <img src="https://www.vivapayments.com/Content/img/logo_wallet-dark.svg"
+          alt="Viva.com" referrerPolicy="no-referrer" width="121" height="21"
+          className="box-content rounded-lg bg-white px-3 py-2 text-slate-900" />
+        <div className="flex flex-wrap gap-x-4 gap-y-2 text-xs font-semibold text-cyan-200">
+          <button type="button" className="underline underline-offset-4" onClick={() => openPolicy('TOS')}>Όροι, ακύρωση και επιστροφές</button>
+          <button type="button" className="underline underline-offset-4" onClick={() => openPolicy('PRIVACY')}>Πολιτική απορρήτου</button>
+        </div>
+      </div>
       {demo && <p className="rounded-2xl border border-amber-300/40 bg-amber-300/10 p-4 text-amber-100">
         <strong>Viva Demo</strong> · Χρησιμοποιήστε μόνο δοκιμαστική κάρτα. Δεν γίνεται πραγματική χρέωση ούτε ενεργοποίηση συνδρομής στην κανονική εφαρμογή.
       </p>}
@@ -216,6 +226,7 @@ function Subscription({ user, status, onChange, legacy, returnMessage, retry }: 
         </fieldset>
         {framed && <p>Για πληρωμή, ανοίξτε την εφαρμογή σε ξεχωριστή καρτέλα.</p>}
         {status.canCheckout && !framed && <>
+          <p>Η πρόσβαση ενεργοποιείται μετά την επιβεβαίωση της πληρωμής. Αν διακόψετε την ανανέωση, διατηρείτε την πρόσβαση ως τη λήξη της πληρωμένης περιόδου. Δεν επιστρέφεται αναλογικά το υπόλοιπο του μήνα, με εξαίρεση εσφαλμένες χρεώσεις και υποχρεωτικές επιστροφές.</p>
           {selected && <label className="flex cursor-pointer items-start gap-3">
             <input type="checkbox" className="mt-1 h-5 w-5 shrink-0 accent-emerald-500" checked={consent} disabled={!canCheckout} onChange={event => setConsent(event.target.checked)} />
             <span>Συμφωνώ να χρεωθώ <strong>{selected.price} με ΦΠΑ</strong> για το {selected.title} σήμερα και αυτόματα κάθε μήνα την ίδια ημερομηνία (UTC). Αν η ημερομηνία δεν υπάρχει σε κάποιον μήνα, η χρέωση γίνεται την τελευταία ημέρα του. Μπορώ να διακόψω την ανανέωση από τη «Συνδρομή» πριν από την επόμενη χρέωση.</span>
