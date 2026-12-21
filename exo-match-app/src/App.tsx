@@ -3,9 +3,10 @@ import * as XLSX from 'xlsx';
 import { AlertTriangle, Lock, Printer, Trash2, FileSpreadsheet, Plus, FolderOpen, ChevronLeft, LayoutDashboard, Settings, X, LogOut, CreditCard, Loader2, KeyRound, Globe, Info, Landmark, Building, Unlink, ShieldCheck, ChevronRight, CheckCircle2, Scale, ArrowLeft, BookOpen, FileUp, Wand2, FileDown, Check, Phone, Mail, MapPin, Link2, Car, Wallet, AlertCircle, Zap, XCircle } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Asset, FundAsset, Collateral, SingularizedAsset, FinancialAsset } from './types';
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, updatePassword, sendEmailVerification, GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { collection, query, where, onSnapshot, doc, setDoc, getDoc, deleteDoc, updateDoc } from "firebase/firestore";
+import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, updatePassword, sendEmailVerification, GoogleAuthProvider, signInWithPopup, type User } from "firebase/auth";
+import { collection, query, where, onSnapshot, doc, setDoc, getDoc, deleteDoc, updateDoc, runTransaction } from "firebase/firestore";
 import { auth, db } from './firebase';
+import { RESEND_DELAY_MS, errorCode, verificationError, remainingSeconds, newProfile } from './emailVerification';
 
 enum OperationType {
   CREATE = 'create',
@@ -342,6 +343,19 @@ export default function App() {
   const [isFetchingAfm, setIsFetchingAfm] = useState(false);
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false); const [loginError, setLoginError] = useState('');
+  const [verificationMessage, setVerificationMessage] = useState<{ type: 'success' | 'error' | 'info', text: string } | null>(null);
+  const [profileError, setProfileError] = useState('');
+  const [resendUntil, setResendUntil] = useState(0);
+  const [verificationClock, setVerificationClock] = useState(Date.now());
+  const verificationBusy = useRef(false);
+  const resendAttempts = useRef(new Map<string, number>());
+  const pendingProfile = useRef<{ uid: string, fields: Record<string, unknown> } | null>(null);
+  const resendSeconds = remainingSeconds(resendUntil, verificationClock);
+  useEffect(() => {
+    if (!resendUntil) return;
+    const timer = window.setInterval(() => setVerificationClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [resendUntil]);
   const [currentUser, setCurrentUser] = useState<string | null>(null);
   
   const [userPlan, setUserPlan] = useState<'BASIC' | 'PRO'>('BASIC');
@@ -422,13 +436,15 @@ export default function App() {
   const [saveStatus, setSaveStatus] = useState<'SAVED' | 'SAVING' | 'ERROR'>('SAVED');
 
   const checkUserAccess = async (user: any) => {
+    if (auth.currentUser?.uid !== user.uid) return;
     setCurrentUser(user.email);
-    if (!user.emailVerified && user.email !== 'info@bizboost.gr' && user.email !== 'gdion77@gmail.com') { setAuthStatus('UNVERIFIED_EMAIL'); return; }
+    if (!user.emailVerified) { setAuthStatus('UNVERIFIED_EMAIL'); return; }
     if (user.email === 'info@bizboost.gr' || user.email === 'gdion77@gmail.com') { setAuthStatus('AUTHORIZED'); setUserPlan('PRO'); return; }
     
     // 1. Check Admin collection first
     try {
       const adminDoc = await getDoc(doc(db, 'Admin', user.uid));
+      if (auth.currentUser?.uid !== user.uid) return;
       if (adminDoc.exists() && adminDoc.data().status === 'active') {
         setAuthStatus('AUTHORIZED');
         setUserPlan('PRO');
@@ -438,6 +454,7 @@ export default function App() {
       console.log("Admin check err", e);
     }
 
+    if (auth.currentUser?.uid !== user.uid) return;
     // 2. Proceed to Stripe check if not admin
     const subRef = collection(db, 'customers', user.uid, 'subscriptions');
     const q = query(subRef, where('status', 'in', ['tracking', 'active', 'trialing']));
@@ -447,6 +464,7 @@ export default function App() {
     }
     
     stripeSubUnsubscribe.current = onSnapshot(q, (snapshot) => {
+      if (auth.currentUser?.uid !== user.uid || !auth.currentUser.emailVerified) return;
       if (!snapshot.empty) {
         setAuthStatus('AUTHORIZED');
         const subData = snapshot.docs[0].data();
@@ -464,11 +482,17 @@ export default function App() {
   useEffect(() => {
     if (appMode === 'LANDING') return; 
     const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
+      stripeSubUnsubscribe.current?.();
+      stripeSubUnsubscribe.current = null;
       if (user) {
         await checkUserAccess(user);
-      } else { setCurrentUser(null); setAuthStatus('LOGIN'); }
+      } else { setCurrentUser(null); setAuthStatus('LOGIN'); setVerificationMessage(null); setProfileError(''); setResendUntil(0); }
     });
-    return () => unsubscribeAuth();
+    return () => {
+      unsubscribeAuth();
+      stripeSubUnsubscribe.current?.();
+      stripeSubUnsubscribe.current = null;
+    };
   }, [appMode]);
 
   useEffect(() => {
@@ -562,30 +586,124 @@ export default function App() {
     }
   };
 
+  const ensureUserProfile = async (user: User, fields: Record<string, unknown> = {}) => {
+    if (!user.email) throw new Error('Missing authenticated email');
+    const userRef = doc(db, 'users', user.uid);
+    const email = user.email;
+    await runTransaction(db, async transaction => {
+      const existing = await transaction.get(userRef);
+      if (!existing.exists()) {
+        transaction.set(userRef, newProfile(email, user.metadata.creationTime
+          ? new Date(user.metadata.creationTime).toISOString()
+          : new Date().toISOString(), fields));
+      }
+    });
+  };
+
+  const recoverProfile = async (user: User) => {
+    const pending = pendingProfile.current;
+    try {
+      await ensureUserProfile(user, pending?.uid === user.uid ? pending.fields : {
+        fullName: user.displayName || '', officeName: ''
+      });
+      if (auth.currentUser?.uid === user.uid) {
+        setProfileError('');
+        if (pendingProfile.current?.uid === user.uid) pendingProfile.current = null;
+      }
+    } catch (error) {
+      const code = errorCode(error);
+      console.warn('ExoMatch profile creation failed:', code);
+      if (auth.currentUser?.uid === user.uid) {
+        setProfileError('Ο λογαριασμός υπάρχει, αλλά δεν αποθηκεύτηκε το προφίλ. Δοκιμάστε ξανά ή επικοινωνήστε με την υποστήριξη (' + code + ').');
+      }
+    }
+  };
+
+  const requestVerification = async (user: User) => {
+    if (auth.currentUser?.uid !== user.uid || user.emailVerified) return;
+    const now = Date.now();
+    const until = resendAttempts.current.get(user.uid) || 0;
+    if (now < until) {
+      setResendUntil(until);
+      setVerificationClock(now);
+      return;
+    }
+    const next = now + RESEND_DELAY_MS;
+    resendAttempts.current.set(user.uid, next);
+    setResendUntil(next);
+    setVerificationClock(now);
+    setVerificationMessage({ type: 'info', text: 'Αποστολή αιτήματος στο Firebase…' });
+    try {
+      auth.languageCode = 'el';
+      await sendEmailVerification(user);
+      if (auth.currentUser?.uid === user.uid) {
+        setVerificationMessage({ type: 'success', text: 'Το Firebase αποδέχθηκε το αίτημα αποστολής. Ελέγξτε τα εισερχόμενα και την ανεπιθύμητη αλληλογραφία. Η παράδοση δεν είναι ακόμη επιβεβαιωμένη.' });
+      }
+    } catch (error) {
+      console.warn('ExoMatch verification request failed:', errorCode(error));
+      if (auth.currentUser?.uid === user.uid) setVerificationMessage({ type: 'error', text: verificationError(error) });
+    }
+  };
+
   const handleAuthAction = async (e: React.FormEvent) => {
     e.preventDefault(); setLoginError('');
+    if (verificationBusy.current) return;
     if (!isLoginMode && !acceptTerms) { setLoginError('Αποδεχτείτε τους Όρους Χρήσης.'); return; }
     if (!isLoginMode && loginPassword !== registerConfirmPassword) { setLoginError('Οι κωδικοί δεν ταιριάζουν.'); return; }
-    setIsLoggingIn(true); 
+    verificationBusy.current = true;
+    setIsLoggingIn(true);
+    setVerificationMessage(null);
+    setProfileError('');
     try {
-      if (isLoginMode) { await signInWithEmailAndPassword(auth, loginEmail, loginPassword); } 
-      else {
-        const userCredential = await createUserWithEmailAndPassword(auth, loginEmail, loginPassword);
-        await sendEmailVerification(userCredential.user);
-        await setDoc(doc(db, 'users', userCredential.user.uid), { 
-          fullName: registerFullName, 
-          officeName: registerOfficeName, 
-          profession: registerProfession,
-          phone: registerPhone,
-          afm: registerAfm,
-          requireInvoice,
-          address: registerAddress,
-          doy: registerDoy,
-          email: loginEmail, 
-          createdAt: new Date().toISOString() 
-        });
+      if (isLoginMode) {
+        const { user } = await signInWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
+        setResendUntil(resendAttempts.current.get(user.uid) || 0);
+        setVerificationClock(Date.now());
+        if (!user.emailVerified) await recoverProfile(user);
+      } else {
+        const { user } = await createUserWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
+        pendingProfile.current = { uid: user.uid, fields: {
+          fullName: registerFullName, officeName: registerOfficeName,
+          profession: registerProfession, phone: registerPhone, afm: registerAfm,
+          requireInvoice, address: registerAddress, doy: registerDoy
+        }};
+        // A failure in either operation must not suppress the other.
+        await Promise.all([recoverProfile(user), requestVerification(user)]);
       }
-    } catch (error: any) { setLoginError('Σφάλμα σύνδεσης. Ελέγξτε τα στοιχεία σας.'); } finally { setIsLoggingIn(false); }
+    } catch (error) {
+      const code = errorCode(error);
+      console.warn('ExoMatch authentication failed:', code);
+      if (code === 'auth/email-already-in-use') {
+        setLoginError('Ο λογαριασμός υπάρχει ήδη. Κάντε είσοδο και επιλέξτε επαναποστολή επιβεβαίωσης.');
+      } else if (['auth/invalid-credential', 'auth/wrong-password', 'auth/user-not-found'].includes(code)) {
+        setLoginError('Λάθος email ή κωδικός πρόσβασης.');
+      } else if (code === 'auth/weak-password') {
+        setLoginError('Ο κωδικός πρέπει να έχει τουλάχιστον 6 χαρακτήρες.');
+      } else {
+        setLoginError('Δεν ολοκληρώθηκε η σύνδεση/εγγραφή (' + code + ').');
+      }
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
+  };
+
+  const handleResendVerification = async () => {
+    const user = auth.currentUser;
+    if (!user || verificationBusy.current || Date.now() < (resendAttempts.current.get(user.uid) || 0)) return;
+    verificationBusy.current = true;
+    setIsLoggingIn(true);
+    try {
+      await user.reload();
+      if (auth.currentUser?.uid !== user.uid) return;
+      if (user.emailVerified) {
+        await user.getIdToken(true);
+        await recoverProfile(user);
+        if (auth.currentUser?.uid === user.uid) await checkUserAccess(user);
+      } else {
+        await Promise.all([recoverProfile(user), requestVerification(user)]);
+      }
+    } catch (error) {
+      console.warn('ExoMatch verification check failed:', errorCode(error));
+      if (auth.currentUser?.uid === user.uid) setVerificationMessage({ type: 'error', text: verificationError(error) });
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
   };
 
   const handleOAuthLogin = async () => {
@@ -593,11 +711,7 @@ export default function App() {
     try {
       const provider = new GoogleAuthProvider();
       const result = await signInWithPopup(auth, provider);
-      const userRef = doc(db, 'users', result.user.uid);
-      const userSnap = await getDoc(userRef);
-      if (!userSnap.exists()) {
-        await setDoc(userRef, { fullName: result.user.displayName || '', officeName: '', email: result.user.email, createdAt: new Date().toISOString() });
-      }
+      await ensureUserProfile(result.user, { fullName: result.user.displayName || '', officeName: '' });
     } catch (error: any) { 
       console.error(error);
       if (error.code === 'auth/cancelled-popup-request' || error.code === 'auth/popup-closed-by-user') {
@@ -621,23 +735,26 @@ export default function App() {
   const strengthLabels = ['Πολύ Αδύναμος', 'Αδύναμος', 'Μέτριος', 'Ισχυρός', 'Πολύ Ισχυρός'];
   const strengthColors = ['bg-rose-500', 'bg-orange-500', 'bg-amber-400', 'bg-teal-500', 'bg-emerald-500'];
 
-  const handleLogout = async () => { await signOut(auth); setLoginEmail(''); setLoginPassword(''); setCurrentView('DASHBOARD'); setAppMode('LANDING'); };
+  const handleLogout = async () => { if (verificationBusy.current) return; await signOut(auth); pendingProfile.current = null; setVerificationMessage(null); setProfileError(''); setResendUntil(0); setLoginEmail(''); setLoginPassword(''); setCurrentView('DASHBOARD'); setAppMode('LANDING'); };
   const handleCheckVerification = async () => {
+    const user = auth.currentUser;
+    if (!user || verificationBusy.current) return;
+    verificationBusy.current = true;
     setIsLoggingIn(true);
     try {
-      if (auth.currentUser) {
-        await auth.currentUser.reload();
-        if (auth.currentUser.emailVerified) {
-          await checkUserAccess(auth.currentUser);
-        } else {
-          alert('Το email δεν έχει επιβεβαιωθεί ακόμα. Παρακαλώ ελέγξτε τα εισερχόμενά σας.');
-        }
+      await user.reload();
+      if (auth.currentUser?.uid !== user.uid) return;
+      if (user.emailVerified) {
+        await user.getIdToken(true);
+        await recoverProfile(user);
+        if (auth.currentUser?.uid === user.uid) await checkUserAccess(user);
+      } else {
+        setVerificationMessage({ type: 'info', text: 'Το email δεν έχει επιβεβαιωθεί ακόμη. Ελέγξτε και την ανεπιθύμητη αλληλογραφία ή ζητήστε επαναποστολή.' });
       }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setIsLoggingIn(false);
-    }
+    } catch (error) {
+      console.warn('ExoMatch verification check failed:', errorCode(error));
+      if (auth.currentUser?.uid === user.uid) setVerificationMessage({ type: 'error', text: verificationError(error) });
+    } finally { verificationBusy.current = false; setIsLoggingIn(false); }
   };
   const handleResetPassword = async (e: React.FormEvent) => { e.preventDefault(); setIsResetting(true); setResetMessage(null); try { await sendPasswordResetEmail(auth, resetEmail); setResetMessage({ type: 'success', text: 'Ελέγξτε τα εισερχόμενά σας!' }); setResetEmail(''); } catch (error: any) { setResetMessage({ type: 'error', text: 'Σφάλμα.' }); } finally { setIsResetting(false); } };
   const handleChangePassword = async (e: React.FormEvent) => { e.preventDefault(); setSettingsMessage(null); if (newPassword !== confirmPassword) { setSettingsMessage({ type: 'error', text: 'Οι κωδικοί δεν ταιριάζουν.' }); return; } try { if (auth.currentUser) { await updatePassword(auth.currentUser, newPassword); setSettingsMessage({ type: 'success', text: 'Ο κωδικός σας άλλαξε!' }); setNewPassword(''); setConfirmPassword(''); } } catch (error: any) { setSettingsMessage({ type: 'error', text: 'Σφάλμα.' }); } };
@@ -2666,9 +2783,16 @@ export default function App() {
             </div>
             <h2 className="text-3xl font-sans font-bold text-white mb-4">Επιβεβαίωση Email</h2>
             <p className="text-slate-400 mb-10 leading-relaxed font-medium">
-              Έχουμε στείλει ένα email επιβεβαίωσης στο <strong className="text-teal">{currentUser}</strong>. 
-              Παρακαλούμε ελέγξτε τα εισερχόμενά σας και κάντε κλικ στο σύνδεσμο για να ενεργοποιήσετε τον λογαριασμό σας.
+              Για να ενεργοποιήσετε τον λογαριασμό <strong className="text-teal">{currentUser}</strong>, επιβεβαιώστε το email σας. Αν δεν λάβατε μήνυμα, ζητήστε επαναποστολή.
             </p>
+            {verificationMessage && (
+              <p role={verificationMessage.type === 'error' ? 'alert' : 'status'} className={`mb-4 text-sm ${verificationMessage.type === 'error' ? 'text-rose-300' : 'text-teal'}`}>{verificationMessage.text}</p>
+            )}
+            {profileError && <p role="alert" className="mb-4 text-sm text-rose-300">{profileError}</p>}
+            <button type="button" onClick={handleResendVerification} disabled={isLoggingIn || resendSeconds > 0}
+              className="w-full py-3 mb-4 text-sm font-bold text-teal border border-teal/40 rounded-2xl hover:bg-teal/10 disabled:opacity-50">
+              {resendSeconds > 0 ? `Επαναποστολή σε ${resendSeconds} δευτ.` : 'Επαναποστολή email επιβεβαίωσης'}
+            </button>
             <button 
               onClick={handleCheckVerification} 
               disabled={isLoggingIn}
@@ -2676,7 +2800,7 @@ export default function App() {
             >
               {isLoggingIn ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Εχω κανει επιβεβαιωση'}
             </button>
-            <button onClick={handleLogout} className="text-xs font-bold text-slate-500 hover:text-teal transition-colors uppercase tracking-widest">
+            <button onClick={handleLogout} disabled={isLoggingIn} className="text-xs font-bold text-slate-500 hover:text-teal transition-colors uppercase tracking-widest disabled:opacity-50">
               Αποσυνδεση
             </button>
           </div>
