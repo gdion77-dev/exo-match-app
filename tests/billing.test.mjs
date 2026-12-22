@@ -34,8 +34,8 @@ function memoryScope(environment) {
       return {
         doc(id) { return doc(prefix + id); },
         where(key, op, n) {
-          assert.ok(op === '>' || op === '<=');
-          rows = rows.filter(([, r]) => op === '>' ? r[key] > n : r[key] <= n);
+          assert.ok(op === '>' || op === '<=' || op === '==');
+          rows = rows.filter(([, r]) => op === '>' ? r[key] > n : op === '==' ? r[key] === n : r[key] <= n);
           return this;
         },
         orderBy(key) { rows.sort((a, b) => a[1][key] - b[1][key]); return this; },
@@ -315,4 +315,77 @@ test('late confirmation of a superseded order cannot grant a second mandate or a
   assert.equal(after.until, paid.until);
   assert.equal(after.autoRenew, false);
   assert.equal(after.review, true);
+});
+
+test('Default refund for an unknown order cannot contact Viva or modify the subscription',async()=>{
+  const f=fixture();
+  let requests=0;
+  f.viva.retrieveTransaction=async()=>{requests++;throw Error('unexpected lookup')};
+  await f.reversal(randomUUID(),{defaultSource:true,orderCode});
+  assert.equal(requests,0);
+  assert.equal((await f.scope.collection('payments').get()).docs.length,0);
+  assert.equal((await f.scope.collection('subscriptions').get()).docs.length,0);
+});
+
+test('a refund received before the known order settles must be retried',async()=>{
+  const f=fixture();
+  const t=await f.start();
+  await assert.rejects(f.reversal(t.transactionId,{defaultSource:true,orderCode}),e=>e.status===409);
+  assert.equal((await f.scope.collection('payments').get()).docs.length,0);
+});
+
+test('the original transaction must independently match a known Default refund and show reversal',async()=>{
+  const f=fixture();
+  const t=await f.start();
+  await f.settle({transactionId:t.transactionId, reference:t.reference});
+  const verify=code=>f.reversal(t.transactionId,{defaultSource:true,orderCode:code});
+  await assert.rejects(verify(orderCode),e=>e.status===409);
+  Object.assign(t,{statusId:'X',paid:false,recurring:false});
+  await assert.rejects(verify('9000000000000001'),e=>e.status===409);
+  assert.equal((await f.status(uid)).autoRenew,true);
+  await verify(orderCode);
+  const sub=await f.status(uid);
+  assert.equal(sub.autoRenew,false);
+  assert.equal(sub.review,true);
+  assert.equal(sub.until,feb);
+});
+
+test('replayed verified refunds preserve first review time and never initiate another charge',async()=>{
+  const f=fixture();
+  const t=await f.start();
+  await f.settle({transactionId:t.transactionId, reference:t.reference});
+  Object.assign(t,{statusId:'R',paid:false,recurring:false});
+  const processRefund=()=>f.reversal(t.transactionId,{defaultSource:true,orderCode});
+  await Promise.all([processRefund(),processRefund()]);
+  const ref=f.scope.collection('subscriptions').doc(uid);
+  const first=(await ref.get()).data();
+  assert.equal(first.reversedAt,jan);
+  f.setTime(jan+90000);
+  await processRefund();
+  assert.deepEqual((await ref.get()).data(),first);
+  f.setTime(mar);
+  assert.equal((await f.run()).processed,0);
+  assert.equal(f.charges.length,0);
+});
+
+test('Default reversal for a pending renewal with a new order code must be retried', async () => {
+  const f = fixture();
+  const first = await f.start();
+  await f.settle({ transactionId: first.transactionId, reference: first.reference });
+  f.setTime(feb + 1);
+  const originalLookup = f.viva.retrieveTransaction;
+  f.viva.retrieveTransaction = async () => { throw new Error('simulated temporary failure'); };
+  assert.equal((await f.run()).review, 1);
+  const renewal = [...f.payments.values()].find(tx => tx.parentId === first.transactionId);
+  assert.notEqual(renewal.orderCode, first.orderCode);
+  const refund = () => f.reversal(renewal.transactionId, { defaultSource: true, orderCode: renewal.orderCode });
+  await assert.rejects(refund(), error => error.status === 409);
+  f.viva.retrieveTransaction = originalLookup;
+  await f.settle({ transactionId: renewal.transactionId, reference: renewal.reference });
+  Object.assign(renewal, { statusId: 'R', paid: false, recurring: false });
+  await refund();
+  const after = await f.status(uid);
+  assert.equal(after.review, true);
+  assert.equal(after.autoRenew, false);
+  assert.equal(f.charges.length, 1);
 });

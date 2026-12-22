@@ -1,6 +1,18 @@
 import { createBilling } from './billing.mjs';
 import { createViva } from './viva.mjs';
 
+function validProductionIdentity(raw) {
+  try {
+    const key = JSON.parse(raw);
+    return key.type === 'service_account' && key.project_id === 'exomatch-pro' &&
+      key.client_email === 'exomatch-billing@exomatch-pro.iam.gserviceaccount.com' &&
+      typeof key.private_key === 'string' && key.private_key.length > 0;
+  } catch {
+    // JSON parser diagnostics can include private material.
+    return false;
+  }
+}
+
 // Deployment metadata comes from Netlify, never the incoming JSON or a query.
 export function settings(env, context) {
   const environment = env.VIVA_ENV;
@@ -15,14 +27,17 @@ export function settings(env, context) {
     !/^\d{4}$/.test(env.VIVA_SOURCE_CODE ?? '') ||
     (live && (env.VIVA_LIVE_ENABLED !== 'true' || context?.deploy?.context !== 'production' ||
       context.deploy.published !== true || origin !== 'https://match.exosuite.gr' ||
-      projectId !== 'exomatch-pro')) ||
+      projectId !== 'exomatch-pro' || env.BILLING_DATABASE_ID !== '(default)' ||
+      env.VIVA_SOURCE_CODE !== '3123' || !validProductionIdentity(env.BILLING_FIREBASE_CREDENTIALS))) ||
     (!live && (projectId === 'exomatch-pro' || origin === 'https://match.exosuite.gr'))) {
     throw new Error('BILLING_CONFIG');
   }
   return {
     environment, origin, projectId, databaseId: env.BILLING_DATABASE_ID,
     credentials: env.BILLING_FIREBASE_CREDENTIALS,
-    renewals: env.VIVA_RENEWALS_ENABLED === 'true',
+    // In production checkout and the scheduler stay disabled until setup is explicitly closed.
+    renewals: env.VIVA_RENEWALS_ENABLED === 'true' &&
+      (live ? env.VIVA_WEBHOOK_SETUP === 'false' : env.VIVA_WEBHOOK_SETUP !== 'true'),
     setup: env.VIVA_WEBHOOK_SETUP === 'true',
     provider: {
       environment, merchantId: env.VIVA_MERCHANT_ID, apiKey: env.VIVA_API_KEY,
