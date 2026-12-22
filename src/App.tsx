@@ -4,47 +4,12 @@ import { AlertTriangle, Lock, Printer, Trash2, FileSpreadsheet, Plus, FolderOpen
 import { motion } from 'motion/react';
 import { Asset, FundAsset, Collateral, SingularizedAsset, FinancialAsset } from './types';
 import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, updatePassword, sendEmailVerification, GoogleAuthProvider, signInWithPopup, getAdditionalUserInfo, type User } from "firebase/auth";
-import { collection, query, where, onSnapshot, doc, setDoc, getDoc, getDocsFromServer, deleteDoc, updateDoc, runTransaction } from "firebase/firestore";
+import { collection, query, where, onSnapshot, doc, getDoc, getDocFromServer, deleteDoc, updateDoc, runTransaction } from "firebase/firestore";
 import { auth, db } from './firebase';
 import { BillingPanel, billingRequest, type BillingStatus } from './Billing';
 import { RESEND_DELAY_MS, errorCode, verificationError, remainingSeconds, newProfile } from './emailVerification';
 
-enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
-}
-
-interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId: string | undefined;
-    email: string | null | undefined;
-    emailVerified: boolean | undefined;
-    isAnonymous: boolean | undefined;
-  }
-}
-
-function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-    },
-    operationType,
-    path
-  }
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
-}
+import { createProject, previousAccess, projectError, projectRequest, type ProjectRequest } from './projects';
 
 import dikigorosImg from './dikigoros.jpg';
 import logistisImg from './logistis.jpg';
@@ -368,7 +333,11 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<string | null>(null);
   
   const [userPlan, setUserPlan] = useState<'BASIC' | 'PRO'>('BASIC');
-  const [usageCount, setUsageCount] = useState<number>(0);
+  const [usage, setUsage] = useState({ month: '', count: 0 });
+  const usageCount = usage.month === new Date().toISOString().slice(0, 7) ? usage.count : 0;
+  const [workspaceUser, setWorkspaceUser] = useState<User | null>(null);
+  const pendingProject = useRef<ProjectRequest | null>(null);
+  const creatingProject = useRef<ProjectRequest | null>(null);
   const [isCreatingCase, setIsCreatingCase] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -382,58 +351,17 @@ export default function App() {
     return (saved === 'GRID' || saved === 'LIST') ? saved : 'GRID';
   });
   const [projects, setProjects] = useState<Project[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
-    return localStorage.getItem('exoMatchPro_activeProjectId');
-  });
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const activeProject = useMemo(() => projects.find(p => p.id === activeProjectId), [projects, activeProjectId]);
+  // Never restore another account's active document on a shared browser.
+  useEffect(() => { localStorage.removeItem('exoMatchPro_activeProjectId'); }, []);
 
-  useEffect(() => {
-    if (activeProjectId) {
-      localStorage.setItem('exoMatchPro_activeProjectId', activeProjectId);
-    } else {
-      localStorage.removeItem('exoMatchPro_activeProjectId');
-    }
-  }, [activeProjectId]);
-
-  const lastLoadedId = useRef<string | null>(null);
+  const openedId = useRef<string | null>(null);
+  const savedLists = useRef<Pick<Project, 'listA' | 'listB' | 'listC' | 'listD'> | null>(null);
   const [manualMatches, setManualMatches] = useState<Record<string, number>>({});
   const [encToMatch, setEncToMatch] = useState<any | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [activeStatModal, setActiveStatModal] = useState<'NONE' | 'LIQUIDATION' | 'UNIQUE_ASSETS' | 'ORPHANS'>('NONE');
-
-  // Load manual matches and lists from project
-  useEffect(() => {
-    if (!activeProjectId) {
-      lastLoadedId.current = null;
-      setListA([]);
-      setListB([]);
-      setListC([]);
-      setManualMatches({});
-      return;
-    }
-    const project = projects.find(p => p.id === activeProjectId);
-    if (project && activeProjectId !== lastLoadedId.current) {
-      setListA(project.listA || []);
-      setListB(project.listB || []);
-      setListC(project.listC || []);
-      setListD(project.listD || []);
-      setManualMatches(project.manualMatches || {});
-      lastLoadedId.current = activeProjectId;
-    }
-  }, [activeProjectId, projects]);
-
-  // Save manual matches to Firestore
-  useEffect(() => {
-    if (!activeProjectId || !activeProject) return;
-    
-    // Only save if there's a change to avoid infinite loops
-    if (JSON.stringify(manualMatches) === JSON.stringify(activeProject.manualMatches || {})) return;
-
-    const projectRef = doc(db, 'projects', activeProjectId);
-    updateDoc(projectRef, { manualMatches }).catch((err: any) => {
-      console.error("Error saving manual matches:", err);
-    });
-  }, [manualMatches, activeProjectId, activeProject]);
 
   const [newFullName, setNewFullName] = useState(''); const [newAfm, setNewAfm] = useState(''); const [newOcwNumber, setNewOcwNumber] = useState('');
   const [afmError, setAfmError] = useState('');
@@ -455,21 +383,13 @@ export default function App() {
     setCurrentUser(user.email);
     if (!user.emailVerified) { setAuthStatus('UNVERIFIED_EMAIL'); return; }
     let prior: 'BASIC' | 'PRO' | null = null;
-    if (user.email === 'info@bizboost.gr' || user.email === 'gdion77@gmail.com') {
-      prior = 'PRO';
-    } else {
-      try {
-        const admin = await getDoc(doc(db, 'Admin', user.uid));
-        if (!current()) return;
-        if (admin.data()?.status === 'active') prior = 'PRO';
-      } catch { /* The server separately checks existing access before issuing any order. */ }
-      if (!prior && current()) {
-        try {
-          const previous = await getDocsFromServer(query(collection(db, 'customers', user.uid, 'subscriptions'),
-            where('status', 'in', ['tracking', 'active', 'trialing'])));
-          if (!previous.empty) prior = String(previous.docs[0].data().role).toLowerCase() === 'pro' ? 'PRO' : 'BASIC';
-        } catch { /* A missing legacy collection cannot establish payment. */ }
-      }
+    let priorWarning = '';
+    try {
+      const access = await previousAccess(user, current);
+      prior = access.plan;
+      if (access.review) priorWarning = 'Η παλιά συνδρομή εμφανίζει ασυμφωνία με την ημερομηνία λήξης. Επικοινωνήστε με την υποστήριξη πριν από νέα πληρωμή.';
+    } catch {
+      priorWarning = 'Δεν επιβεβαιώθηκε το δικαίωμα πρόσβασης. Δοκιμάστε ξανά πριν από νέα πληρωμή.';
     }
     if (!current()) return;
     if (returnOwner.current && returnOwner.current !== user.uid) returning.current = null;
@@ -504,19 +424,13 @@ export default function App() {
         : 'Η πληρωμή δεν έχει επιβεβαιωθεί. Αν έγινε χρέωση, ελέγξτε ξανά τη συνδρομή σας πριν επιχειρήσετε νέα πληρωμή.';
       setBillingOpen(!!status?.active);
     }
-    setBillingMessage(message);
+    if (priorWarning && status) status = { ...status, canCheckout: false };
+    setBillingMessage([message, priorWarning].filter(Boolean).join(' '));
     setBilling(status);
     setHasPriorAccess(!!prior);
     const paid = status?.environment === 'live' && status.active ? status.plan : null;
     setUserPlan(prior ?? paid ?? 'BASIC');
     setAuthStatus(prior || paid ? 'AUTHORIZED' : 'PAYWALL');
-    try {
-      const usageDocRef = doc(db, 'user_usage', user.uid);
-      const usageSnap = await getDoc(usageDocRef);
-      if (!current()) return;
-      const currentMonthStr = new Date().toISOString().slice(0, 7); 
-      if (usageSnap.exists() && usageSnap.data().month === currentMonthStr) { setUsageCount(usageSnap.data().count || 0); } else { setUsageCount(0); }
-    } catch (e) { console.log("Usage tracking err."); }
   };
 
   useEffect(() => {
@@ -524,6 +438,27 @@ export default function App() {
     const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
       accessRequest.current++;
       automaticChecks.current = 0;
+      setWorkspaceUser(user);
+      openedId.current = null;
+      savedLists.current = null;
+      pendingProject.current = null;
+      creatingProject.current = null;
+      setProjects([]);
+      setActiveProjectId(null);
+      setListA([]); setListB([]); setListC([]); setListD([]);
+      setManualMatches({});
+      setEncToMatch(null);
+      setProjectToDelete(null);
+      setActiveStatModal('NONE');
+      setCurrentView('DASHBOARD');
+      setIsModalOpen(false);
+      setNewFullName(''); setNewAfm(''); setNewOcwNumber('');
+      setCreateError(null); setAfmError('');
+      setIsCreatingCase(false); setIsProcessing(false);
+      setUsage({ month: '', count: 0 });
+      setUserPlan('BASIC');
+      setSaveStatus('SAVED');
+      setNewPassword(''); setConfirmPassword(''); setSettingsMessage(null);
       if (!user && returnOwner.current) {
         returning.current = null;
         returnOwner.current = null;
@@ -573,36 +508,50 @@ export default function App() {
   }, [billing, appMode]);
 
   useEffect(() => {
-    if (authStatus === 'AUTHORIZED' && auth.currentUser) {
-      console.log("Setting up projects subscription...");
-      const q = query(collection(db, 'projects'), where('ownerUid', '==', auth.currentUser.uid));
-      const unsubscribe = onSnapshot(q, (snapshot) => {
-        const fetchedProjects = snapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data()
-        })) as Project[];
-        console.log(`Fetched ${fetchedProjects.length} projects from Firestore.`);
-        setProjects(fetchedProjects);
-      }, (error) => {
-        console.error("Error fetching projects:", error);
-      });
-      return () => unsubscribe();
-    }
-  }, [authStatus]);
+    if (authStatus !== 'AUTHORIZED' || !workspaceUser || auth.currentUser !== workspaceUser) return;
+    let subscribed = true;
+    const current = () => subscribed && auth.currentUser === workspaceUser;
+    const q = query(collection(db, 'projects'), where('ownerUid', '==', workspaceUser.uid));
+    const unsubscribeProjects = onSnapshot(q, snapshot => {
+      if (!current()) return;
+      setProjects(snapshot.docs.map(d => ({ ...d.data(), id: d.id })) as Project[]);
+    }, () => {
+      if (current()) setProjects([]);
+    });
+    // The counter is for display only. The server checks and increments it atomically.
+    const unsubscribeUsage = onSnapshot(doc(db, 'user_usage', workspaceUser.uid), snap => {
+      if (!current()) return;
+      const data = snap.data();
+      if (!data) setUsage({ month: '', count: 0 });
+      else if (typeof data.month === 'string' && Number.isSafeInteger(data.count) && data.count >= 0) {
+        setUsage({ month: data.month, count: data.count });
+      }
+    }, () => { /* The next successful creation also returns the current usage. */ });
+    return () => {
+      subscribed = false;
+      unsubscribeProjects();
+      unsubscribeUsage();
+    };
+  }, [authStatus, workspaceUser]);
 
   useEffect(() => {
+    if (authStatus !== 'AUTHORIZED' || !workspaceUser || !activeProjectId) return;
+    const current = () => auth.currentUser === workspaceUser && openedId.current === activeProjectId;
+    const previous = savedLists.current;
+    if (!current() || !previous) return;
+    // A snapshot from another tab must never cause this tab to write its old lists back.
+    const changed = {
+      ...(previous.listA !== listA && { listA }),
+      ...(previous.listB !== listB && { listB }),
+      ...(previous.listC !== listC && { listC }),
+      ...(previous.listD !== listD && { listD }),
+    };
+    if (!Object.keys(changed).length) return;
     const saveActiveProject = async () => {
-      if (authStatus === 'AUTHORIZED' && auth.currentUser && activeProjectId) {
+      if (current()) {
         setSaveStatus('SAVING');
         try {
-          const payload = {
-            listA,
-            listB,
-            listC,
-            listD,
-            manualMatches,
-            updatedAt: new Date().toISOString()
-          };
+          const payload = { ...changed, updatedAt: new Date().toISOString() };
           
           const payloadSize = new Blob([JSON.stringify(payload)]).size;
           if (payloadSize > 900000) { // ~900KB
@@ -611,22 +560,28 @@ export default function App() {
             return;
           }
           
-          await setDoc(doc(db, 'projects', activeProjectId), payload, { merge: true });
-          setSaveStatus('SAVED');
-          console.log(`Saved project ${activeProjectId} to Firestore.`);
-        } catch (err) {
-          setSaveStatus('ERROR');
-          console.error("Error saving active project to Firestore:", err);
+          await updateDoc(doc(db, 'projects', activeProjectId), payload);
+          if (current()) savedLists.current = { listA, listB, listC, listD };
+          if (current()) setSaveStatus('SAVED');
+        } catch {
+          if (current()) setSaveStatus('ERROR');
         }
       }
     };
 
-    const timeoutId = setTimeout(saveActiveProject, 2000); 
+    const timeoutId = setTimeout(saveActiveProject, 2000);
     return () => clearTimeout(timeoutId);
-  }, [listA, listB, listC, listD, manualMatches, activeProjectId, authStatus]);
+  }, [listA, listB, listC, listD, activeProjectId, authStatus, workspaceUser]);
 
-  // Removed redundant local projects sync to prevent infinite loops. 
-  // Firestore onSnapshot handles the projects array updates.
+  const recordManualMatch = (code: number) => {
+    if (!workspaceUser || auth.currentUser !== workspaceUser || !activeProjectId || openedId.current !== activeProjectId) return;
+    const matches = { ...manualMatches, [encToMatch.id]: code };
+    setManualMatches(matches);
+    setEncToMatch(null);
+    updateDoc(doc(db, 'projects', activeProjectId), { manualMatches: matches }).catch(() => {
+      if (auth.currentUser === workspaceUser && openedId.current === activeProjectId) setSaveStatus('ERROR');
+    });
+  };
 
   const handleAfmChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value.replace(/\D/g, '');
@@ -902,111 +857,102 @@ export default function App() {
   const handleResetPassword = async (e: React.FormEvent) => { e.preventDefault(); setIsResetting(true); setResetMessage(null); try { await sendPasswordResetEmail(auth, resetEmail); setResetMessage({ type: 'success', text: 'Ελέγξτε τα εισερχόμενά σας!' }); setResetEmail(''); } catch (error: any) { setResetMessage({ type: 'error', text: 'Σφάλμα.' }); } finally { setIsResetting(false); } };
   const handleChangePassword = async (e: React.FormEvent) => { e.preventDefault(); setSettingsMessage(null); if (newPassword !== confirmPassword) { setSettingsMessage({ type: 'error', text: 'Οι κωδικοί δεν ταιριάζουν.' }); return; } try { if (auth.currentUser) { await updatePassword(auth.currentUser, newPassword); setSettingsMessage({ type: 'success', text: 'Ο κωδικός σας άλλαξε!' }); setNewPassword(''); setConfirmPassword(''); } } catch (error: any) { setSettingsMessage({ type: 'error', text: 'Σφάλμα.' }); } };
 
-  const handleCreateProject = async (e: React.FormEvent) => { 
-    e.preventDefault(); 
-    if (!newFullName.trim()) return; 
+  const showProjectForm = () => {
+    if (creatingProject.current) return;
+    // A stale local count must not block a retry or override a newly granted plan.
+    setCreateError(null);
+    setIsModalOpen(true);
+  };
+
+  const closeProjectForm = () => {
+    if (!creatingProject.current) setIsModalOpen(false);
+  };
+
+  const handleCreateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (creatingProject.current || !newFullName.trim()) return;
     if (newAfm.trim() && !/^\d{9}$/.test(newAfm.trim())) { setAfmError('Το ΑΦΜ πρέπει να έχει 9 ψηφία.'); return; }
-    if (isCreatingCase) return;
+    const user = workspaceUser;
+    if (authStatus !== 'AUTHORIZED' || !user || auth.currentUser !== user || !user.emailVerified) {
+      setCreateError(projectError(new Error('unauthorized')));
+      return;
+    }
+    let request: ProjectRequest;
+    try {
+      request = projectRequest(user.uid, { fullName: newFullName, afm: newAfm, ocwNumber: newOcwNumber }, pendingProject.current);
+    } catch (error) {
+      setCreateError(projectError(error));
+      return;
+    }
+    pendingProject.current = request;
+    creatingProject.current = request;
     setIsCreatingCase(true);
     setCreateError(null);
-    console.log("Starting project creation...");
+    const current = () => creatingProject.current === request && auth.currentUser === user;
     try {
-      // 1. Update usage (Safe block)
-      try {
-        if (auth.currentUser && currentUser !== 'info@bizboost.gr' && currentUser !== 'gdion77@gmail.com') {
-          console.log("Updating user usage...");
-          const usageDocRef = doc(db, 'user_usage', auth.currentUser.uid);
-          const currentMonthStr = new Date().toISOString().slice(0, 7); 
-          let newCount = 1;
-          const usageSnap = await getDoc(usageDocRef);
-          if (usageSnap.exists() && usageSnap.data().month === currentMonthStr) { newCount = (usageSnap.data().count || 0) + 1; }
-          await setDoc(usageDocRef, { count: newCount, month: currentMonthStr }, { merge: true });
-          setUsageCount(newCount);
-          console.log("User usage updated.");
-        }
-      } catch (usageErr) {
-        console.error("Usage update failed (non-blocking):", usageErr);
+      const result = await createProject(user, request, current);
+      if (!current()) return;
+      // A retry can resolve to an already edited document. Never open an invented blank copy.
+      const saved = await getDocFromServer(doc(db, 'projects', result.projectId));
+      if (!current()) return;
+      if (!saved.exists() || saved.data().ownerUid !== user.uid) throw new Error('unavailable');
+      const project = { ...saved.data(), id: saved.id } as Project;
+      setUserPlan(result.plan);
+      setUsage({ count: result.count, month: result.month });
+      setProjects(prev => [project, ...prev.filter(p => p.id !== project.id)]);
+      pendingProject.current = null;
+      setNewFullName(''); setNewAfm(''); setNewOcwNumber('');
+      setAfmError(''); setIsModalOpen(false);
+      openProject(project);
+    } catch (error) {
+      if (!current()) return;
+      setCreateError(projectError(error));
+    } finally {
+      if (creatingProject.current === request) {
+        creatingProject.current = null;
+        setIsCreatingCase(false);
       }
-
-      const projectId = Math.random().toString(36).substring(2, 9);
-      const newProject: Project = { 
-        id: projectId, 
-        fullName: newFullName.trim(), 
-        afm: newAfm.trim() || '-', 
-        ocwNumber: newOcwNumber.trim() || '-', 
-        date: new Date().toLocaleDateString('el-GR'), 
-        listA: [], 
-        listB: [], 
-        listC: [],
-        listD: []
-      }; 
-
-      // 2. Save to Firestore if authenticated
-      if (auth.currentUser) {
-        console.log("Saving project to Firestore...");
-        try {
-          await setDoc(doc(db, 'projects', projectId), {
-            ...newProject,
-            ownerUid: auth.currentUser.uid,
-            createdAt: new Date().toISOString()
-          });
-          console.log("Project saved to Firestore.");
-        } catch (fsErr: any) {
-          if (fsErr.code === 'permission-denied' || (fsErr.message && fsErr.message.includes('permission'))) {
-             throw new Error("Δεν έχετε δικαίωμα δημιουργίας φακέλου. Παρακαλώ ελέγξτε τη σύνδεσή σας.");
-          }
-          handleFirestoreError(fsErr, OperationType.WRITE, `projects/${projectId}`);
-        }
-      }
-
-      setProjects(prev => [newProject, ...prev]); 
-      setNewFullName(''); setNewAfm(''); setNewOcwNumber(''); setAfmError(''); setIsModalOpen(false); 
-      console.log("Opening project...");
-      openProject(newProject); 
-    } catch (err: any) { 
-      console.error("Project creation error:", err);
-      let errorMessage = "Παρουσιάστηκε σφάλμα κατά τη δημιουργία του φακέλου. Παρακαλώ δοκιμάστε ξανά.";
-      if (err.message) {
-        try {
-          const parsed = JSON.parse(err.message);
-          if (parsed.error && parsed.error.includes('permission')) {
-             errorMessage = "Δεν έχετε δικαίωμα δημιουργίας φακέλου. Παρακαλώ ελέγξτε τη σύνδεσή σας.";
-          }
-        } catch (e) {
-          if (err.message.includes('permission')) {
-             errorMessage = "Δεν έχετε δικαίωμα δημιουργίας φακέλου. Παρακαλώ ελέγξτε τη σύνδεσή σας.";
-          } else {
-             errorMessage = err.message;
-          }
-        }
-      }
-      setCreateError(errorMessage);
-    } finally { 
-      setIsCreatingCase(false); 
-      console.log("Project creation finished.");
     }
   };
 
-  const confirmDeleteProject = async () => { 
-    if (projectToDelete) { 
-      try {
-        if (auth.currentUser) {
-          await deleteDoc(doc(db, 'projects', projectToDelete));
-        }
-        setProjects(prev => prev.filter(p => p.id !== projectToDelete)); 
-        setProjectToDelete(null); 
-      } catch (err) {
-        console.error("Error deleting project:", err);
-        alert("Σφάλμα κατά τη διαγραφή.");
-      }
-    } 
+  const confirmDeleteProject = async () => {
+    if (!projectToDelete || !workspaceUser || auth.currentUser !== workspaceUser) return;
+    try {
+      await deleteDoc(doc(db, 'projects', projectToDelete));
+      if (auth.currentUser !== workspaceUser) return;
+      setProjects(prev => prev.filter(p => p.id !== projectToDelete));
+      setProjectToDelete(null);
+    } catch {
+      if (auth.currentUser === workspaceUser) alert('Σφάλμα κατά τη διαγραφή.');
+    }
   };
-  const openProject = (project: Project) => { setActiveProjectId(project.id); setListA(project.listA || []); setListB(project.listB || []); setListC(project.listC || []); setListD(project.listD || []); setCurrentView('WORKSPACE'); };
-  const goToDashboard = () => { setActiveProjectId(null); setListA([]); setListB([]); setListC([]); setListD([]); setCurrentView('DASHBOARD'); setActiveStatModal('NONE'); };
+
+  const openProject = (project: Project) => {
+    if (!workspaceUser || auth.currentUser !== workspaceUser) return;
+    openedId.current = project.id;
+    setActiveProjectId(project.id);
+    const lists = { listA: project.listA || [], listB: project.listB || [], listC: project.listC || [], listD: project.listD || [] };
+    savedLists.current = lists;
+    setListA(lists.listA); setListB(lists.listB);
+    setListC(lists.listC); setListD(lists.listD);
+    setManualMatches(project.manualMatches || {});
+    setSaveStatus('SAVED');
+    setCurrentView('WORKSPACE');
+  };
+  const goToDashboard = () => {
+    openedId.current = null;
+    savedLists.current = null;
+    setActiveProjectId(null);
+    setListA([]); setListB([]); setListC([]); setListD([]);
+    setManualMatches({}); setEncToMatch(null); setIsProcessing(false);
+    setCurrentView('DASHBOARD'); setActiveStatModal('NONE');
+  };
   const clearData = () => { setListA([]); setListB([]); };
   
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, type: 'A' | 'B' | 'C' | 'D') => {
     const files = Array.from(e.target.files || []) as File[]; if (files.length === 0) return;
+    const current = () => !!workspaceUser && auth.currentUser === workspaceUser && !!activeProjectId && openedId.current === activeProjectId;
+    if (!current()) return;
     setIsProcessing(true);
     const processingDelay = 1800; // 1.8 seconds for a good UX feel
 
@@ -1280,6 +1226,7 @@ export default function App() {
     }
     
     setTimeout(() => {
+      if (!current()) return;
       if (allNewItems.length === 0) {
         alert("Το αρχείο φαίνεται να είναι άδειο ή δεν βρέθηκαν έγκυρα δεδομένα.");
       } else {
@@ -1293,6 +1240,7 @@ export default function App() {
       if (e.target) e.target.value = ''; 
     }, processingDelay);
   } catch (error) {
+    if (!current()) return;
     console.error("Error processing file:", error);
     setIsProcessing(false);
   }
@@ -3020,29 +2968,29 @@ export default function App() {
           
           {isModalOpen && currentView === 'DASHBOARD' && (
             <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
-              <div className="absolute inset-0 bg-blue-950/40 backdrop-blur-sm" onClick={() => setIsModalOpen(false)} />
+              <div className="absolute inset-0 bg-blue-950/40 backdrop-blur-sm" onClick={closeProjectForm} />
               <div className="bg-white/90 backdrop-blur-xl rounded-2xl shadow-2xl w-full max-w-lg relative z-10 overflow-hidden border border-blue-200 p-8">
                 <div className="flex justify-between items-center mb-6 bg-blue-50/50 p-4 rounded-xl -mt-4 -mx-4 border-b border-blue-100">
                   <div className="flex items-center gap-3"><div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-900 flex items-center justify-center"><FolderOpen className="w-4 h-4" /></div><h3 className="font-bold text-lg text-blue-950 tracking-tight">{t.newCase}</h3></div>
-                  <button onClick={() => setIsModalOpen(false)} aria-label="Κλείσιμο παραθύρου" className="text-slate-400 hover:text-blue-900 hover:bg-blue-100 p-2 rounded-lg transition-colors"><X className="w-5 h-5" aria-hidden="true" /></button>
+                  <button onClick={closeProjectForm} aria-label="Κλείσιμο παραθύρου" className="text-slate-400 hover:text-blue-900 hover:bg-blue-100 p-2 rounded-lg transition-colors"><X className="w-5 h-5" aria-hidden="true" /></button>
                 </div>
                 <form onSubmit={handleCreateProject} className="space-y-5">
-                  <div><label className="block text-xs font-bold text-blue-900 uppercase tracking-wide mb-2">ΟΝΟΜΑΤΕΠΩΝΥΜΟ ΟΦΕΙΛΕΤΗ <span className="text-rose-500">*</span></label><input type="text" autoFocus required value={newFullName} onChange={(e) => setNewFullName(e.target.value)} placeholder="π.χ. Παπαδόπουλος Ιωάννης" className="w-full px-4 py-3 bg-white/60 backdrop-blur-sm border border-blue-200 rounded-xl focus:ring-2 focus:ring-blue-500/50 text-blue-950 font-medium" /></div>
+                  <div><label className="block text-xs font-bold text-blue-900 uppercase tracking-wide mb-2">ΟΝΟΜΑΤΕΠΩΝΥΜΟ ΟΦΕΙΛΕΤΗ <span className="text-rose-500">*</span></label><input type="text" autoFocus required maxLength={199} disabled={isCreatingCase} value={newFullName} onChange={(e) => setNewFullName(e.target.value)} placeholder="π.χ. Παπαδόπουλος Ιωάννης" className="w-full px-4 py-3 bg-white/60 backdrop-blur-sm border border-blue-200 rounded-xl focus:ring-2 focus:ring-blue-500/50 text-blue-950 font-medium" /></div>
                   <div className="grid grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-bold text-blue-900 uppercase tracking-wide mb-2">ΑΦΜ</label>
-                      <input type="text" maxLength={9} value={newAfm} onChange={(e) => { setNewAfm(e.target.value.replace(/\D/g, '')); setAfmError(''); }} placeholder="π.χ. 012345678" className={`w-full px-4 py-3 bg-white/60 backdrop-blur-sm border ${afmError ? 'border-rose-500 focus:ring-rose-500/50' : 'border-blue-200 focus:ring-blue-500/50'} rounded-xl focus:ring-2 text-sm font-mono text-blue-950`} />
+                      <input type="text" maxLength={9} disabled={isCreatingCase} value={newAfm} onChange={(e) => { setNewAfm(e.target.value.replace(/\D/g, '')); setAfmError(''); }} placeholder="π.χ. 012345678" className={`w-full px-4 py-3 bg-white/60 backdrop-blur-sm border ${afmError ? 'border-rose-500 focus:ring-rose-500/50' : 'border-blue-200 focus:ring-blue-500/50'} rounded-xl focus:ring-2 text-sm font-mono text-blue-950`} />
                       {afmError && <p className="text-rose-500 text-xs mt-1 font-medium">{afmError}</p>}
                     </div>
-                    <div><label className="block text-xs font-bold text-blue-900 uppercase tracking-wide mb-2">ΑΡ. ΑΙΤΗΣΗΣ</label><input type="text" value={newOcwNumber} onChange={(e) => setNewOcwNumber(e.target.value)} placeholder="π.χ. ΑΙΤ-2026-891" className="w-full px-4 py-3 bg-white/60 backdrop-blur-sm border border-blue-200 rounded-xl focus:ring-2 focus:ring-blue-500/50 text-sm font-mono text-blue-950" /></div>
+                    <div><label className="block text-xs font-bold text-blue-900 uppercase tracking-wide mb-2">ΑΡ. ΑΙΤΗΣΗΣ</label><input type="text" maxLength={49} disabled={isCreatingCase} value={newOcwNumber} onChange={(e) => setNewOcwNumber(e.target.value)} placeholder="π.χ. ΑΙΤ-2026-891" className="w-full px-4 py-3 bg-white/60 backdrop-blur-sm border border-blue-200 rounded-xl focus:ring-2 focus:ring-blue-500/50 text-sm font-mono text-blue-950" /></div>
                   </div>
                   {createError && (
-                    <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-600 text-sm font-medium">
+                    <div role="alert" className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-600 text-sm font-medium">
                       {createError}
                     </div>
                   )}
                   <div className="pt-4 border-t border-slate-100 flex justify-end gap-3">
-                    <button type="button" onClick={() => setIsModalOpen(false)} className="px-5 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-200/50 rounded-xl transition-colors">Ακύρωση</button>
+                    <button type="button" onClick={closeProjectForm} className="px-5 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-200/50 rounded-xl transition-colors">Ακύρωση</button>
                     {(!newFullName.trim() || isCreatingCase) ? (
                       <button 
                         type="button" 
@@ -3105,7 +3053,7 @@ export default function App() {
                     <p className="text-slate-500 font-medium text-sm">Διαχειριστείτε τους φακέλους των πελατών σας και δημιουργήστε νέους.</p>
                   </div>
                   <div className="flex items-center gap-4">
-                    {userPlan === 'BASIC' && currentUser !== 'info@bizboost.gr' && (
+                    {userPlan === 'BASIC' && (
                       <div className="flex flex-col items-end">
                         <span className="text-xs font-bold text-slate-500 bg-white px-3 py-1.5 rounded-full shadow-sm border border-blue-100 mb-1">
                           Υποθέσεις: <span className={usageCount >= 5 ? 'text-rose-600' : 'text-blue-600'}>{usageCount} / 5</span>
@@ -3113,11 +3061,7 @@ export default function App() {
                         {usageCount >= 4 && usageCount < 5 && <span className="text-[10px] text-amber-600 font-bold">Πλησιάζετε το όριο!</span>}
                       </div>
                     )}
-                    <button onClick={() => {
-                        if (currentUser !== 'info@bizboost.gr' && userPlan === 'BASIC' && usageCount >= 5) {
-                           alert("Έχετε φτάσει το μηνιαίο όριο των 5 υποθέσεων του Basic πλάνου.\n\nΓια αλλαγή πλάνου, επικοινωνήστε με την υποστήριξη από το μενού 'Συνδρομή'.");
-                        } else { setIsModalOpen(true); }
-                    }} className="bg-teal-600 hover:bg-teal-700 text-white px-6 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest flex items-center gap-2 shadow-xl shadow-teal-600/20 transition-all transform hover:-translate-y-1"><Plus className="w-5 h-5" /> {t.newCase}</button>
+                    <button onClick={showProjectForm} className="bg-teal-600 hover:bg-teal-700 text-white px-6 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest flex items-center gap-2 shadow-xl shadow-teal-600/20 transition-all transform hover:-translate-y-1"><Plus className="w-5 h-5" /> {t.newCase}</button>
                   </div>
                 </header>
                 {(projects || []).length === 0 ? (
@@ -3127,7 +3071,7 @@ export default function App() {
                     </div>
                     <h3 className="text-2xl font-bold text-blue-950 mb-3">{t.emptyWorkspace}</h3>
                     <p className="text-base text-slate-500 mb-8 max-w-md leading-relaxed">Δεν έχετε δημιουργήσει ακόμα κάποιον φάκελο πελάτη. Ξεκινήστε προσθέτοντας την πρώτη σας υπόθεση για να κάνετε αυτόματη μοναδικοποίηση.</p>
-                    <button onClick={() => setIsModalOpen(true)} className="bg-blue-900 hover:bg-blue-800 text-white px-8 py-4 rounded-xl font-bold text-base flex items-center gap-3 shadow-xl shadow-blue-900/20 transition-all transform hover:-translate-y-1">
+                    <button onClick={showProjectForm} className="bg-blue-900 hover:bg-blue-800 text-white px-8 py-4 rounded-xl font-bold text-base flex items-center gap-3 shadow-xl shadow-blue-900/20 transition-all transform hover:-translate-y-1">
                       <Plus className="w-5 h-5" /> Δημιουργία Πρώτου Φακέλου
                     </button>
                   </div>
@@ -3841,10 +3785,7 @@ export default function App() {
                       {Array.from(new Map((results || []).filter(r => r.globalCode !== 0).map(r => [r.globalCode, r])).values()).map(r => (
                         <div 
                           key={r.globalCode} 
-                          onClick={() => {
-                            setManualMatches(prev => ({ ...prev, [encToMatch.id]: r.globalCode }));
-                            setEncToMatch(null);
-                          }}
+                          onClick={() => recordManualMatch(Number(r.globalCode))}
                           className="p-4 bg-white border border-slate-200 rounded-xl hover:border-teal-400 hover:shadow-md cursor-pointer transition-all flex justify-between items-center group"
                         >
                           <div className="flex items-center gap-4">
