@@ -164,12 +164,25 @@ export function createBilling({ scope, viva, environment, now = Date.now, hasLeg
     });
   }
 
-  async function reversal(parentId) {
+  async function reversal(parentId, { defaultSource = false, orderCode } = {}) {
     requireThat(isId(parentId));
     parentId = parentId.toLowerCase();
     const receipt = ref('payments', parentId);
     const original = (await receipt.get()).data();
+    if (!original && defaultSource) {
+      // A renewal can carry a new order number that was never in orders.
+      // Retry an early reversal for a known order or renewal. Ignore other apps.
+      const knownOrder = isOrderCode(orderCode) && (await ref('orders', orderCode).get()).exists;
+      if (!knownOrder) {
+        const matches = await scope.collection('attempts')
+          .where('transactionId', '==', parentId).limit(1).get();
+        if (!matches.docs.length) return;
+      }
+    }
     requireThat(original, 'pending', 409);
+    if (defaultSource) {
+      requireThat(original.transactionId === parentId && original.orderCode === orderCode, 'pending', 409);
+    }
     const payment = await viva.retrieveTransaction(parentId);
     requireThat(payment.transactionId === parentId && payment.orderCode === original.orderCode &&
       payment.currencyCode === '978' && payment.reference === original.reference &&
@@ -177,10 +190,14 @@ export function createBilling({ scope, viva, environment, now = Date.now, hasLeg
       ['X','R','M','MA','MI','MS','ML'].includes(payment.statusId), 'pending', 409);
     const doc = subRef(original.uid);
     await transaction(async tx => {
+      const current = (await tx.get(receipt)).data();
+      requireThat(current?.uid === original.uid && current.reference === original.reference &&
+        current.orderCode === original.orderCode && current.transactionId === parentId, 'pending', 409);
+      if (current.reversalStatus === payment.statusId && current.state === 'review') return;
       const sub = (await tx.get(doc)).data();
       tx.update(receipt, { state: 'review', reversalStatus: payment.statusId });
       if (sub?.initialTransactionId === original.initialTransactionId) {
-        tx.update(doc, { review: true, reversedAt: now(), autoRenew: false, dueAt: null });
+        tx.update(doc, { review: true, reversedAt: sub.reversedAt ?? now(), autoRenew: false, dueAt: null });
       }
     });
   }

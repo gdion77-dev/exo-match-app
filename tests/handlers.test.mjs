@@ -15,6 +15,10 @@ const demo = {
   VIVA_RENEWALS_ENABLED: 'true',
 };
 const live = { ...demo, VIVA_ENV: 'live', VIVA_LIVE_ENABLED: 'true',
+  VIVA_SOURCE_CODE: '3123', BILLING_FIREBASE_CREDENTIALS: JSON.stringify({
+    type: 'service_account', project_id: 'exomatch-pro', private_key: 'mock-credentials',
+    client_email: 'exomatch-billing@exomatch-pro.iam.gserviceaccount.com',
+  }),
   BILLING_ORIGIN: 'https://match.exosuite.gr', BILLING_FIREBASE_PROJECT_ID: 'exomatch-pro' };
 const preview = { ip: '20.50.240.57', deploy: { context: 'deploy-preview', published: false } };
 const published = { deploy: { context: 'production', published: true } };
@@ -176,7 +180,7 @@ test('webhooks reject wrong merchants and malformed sources, ignore failed trans
   assert.equal((await post('{"customer-data"')).status, 400);
   assert.deepEqual(f.calls, []);
   assert.equal((await post({ ...event, EventData: { ...event.EventData, Amount: 0, StatusId: 'F' } })).status, 200);
-  assert.equal((await post({ EventTypeId: 1797, EventData: { ...event.EventData, ParentId: confirmation.transactionId } })).status, 200);
+  assert.equal((await post({ EventTypeId: 1797, EventData: { ...event.EventData, TransactionId: randomUUID(), ParentId: confirmation.transactionId } })).status, 200);
   assert.deepEqual(f.calls, [
     ['settle', { transactionId: confirmation.transactionId, reference: event.EventData.MerchantTrns }],
     ['reversal', confirmation.transactionId],
@@ -195,4 +199,82 @@ test('unverified or unavailable settlement never produces a success response or 
     }
   }
   assert.deepEqual(f.calls, []);
+});
+
+test('live configuration rejects Booking, wrong database and unrelated service accounts before any challenge', async () => {
+  const credential = JSON.parse(live.BILLING_FIREBASE_CREDENTIALS);
+  for (const patch of [
+    { VIVA_SOURCE_CODE: '2901' }, { VIVA_SOURCE_CODE: '9999' }, { BILLING_DATABASE_ID: 'other' },
+    { BILLING_FIREBASE_CREDENTIALS: '{"private":"mock-secret' },
+    ...[{ client_email: 'other@example.invalid' }, { type:'other' }, { project_id:'other' }, { private_key:'' }]
+      .map(value => ({ BILLING_FIREBASE_CREDENTIALS: JSON.stringify({ ...credential, ...value }) })),
+  ]) {
+    const f = fixture({ env: { ...live, VIVA_WEBHOOK_SETUP:'true', ...patch },
+      context: { ...published, ip:'20.54.89.16' } });
+    assert.equal((await f.send(null, { hook:true, method:'GET', host:live.BILLING_ORIGIN })).status,503);
+    assert.deepEqual([f.challenges, f.calls], [[], []]);
+  }
+});
+
+test('setup overrides checkout and scheduled renewals even with both switches set, while cancellation remains available', async () => {
+  const env = { ...live, VIVA_RENEWALS_ENABLED:'true', VIVA_WEBHOOK_SETUP:'true' };
+  const host = live.BILLING_ORIGIN;
+  assert.equal(settings(env, published).renewals,false);
+  const f = fixture({ env, context:{ ...published, ip:'20.54.89.16' } });
+  assert.equal((await f.send(checkout, {host})).status,503);
+  assert.equal((await f.send({action:'cancel'}, {host})).status,200);
+  assert.equal((await f.send(null, {host, hook:true, method:'GET'})).status,200);
+  assert.deepEqual(f.calls, [['cancel',user.uid]]);
+  const closed = { ...env, VIVA_RENEWALS_ENABLED:'false', VIVA_WEBHOOK_SETUP:'false' };
+  assert.equal(settings(closed, published).renewals,false);
+  const after = fixture({env:closed, context:{...published, ip:'20.54.89.16'}});
+  assert.equal((await after.send(null, {host, hook:true, method:'GET'})).status,405);
+  assert.deepEqual(after.challenges,[]);
+});
+
+test('both event types accept source 3123 and acknowledge 2901 without invoking billing', async () => {
+  const f = fixture({env:{...live,VIVA_RENEWALS_ENABLED:'false'},context:{...published,ip:'20.54.89.16'}});
+  const parent = randomUUID();
+  for(const source of ['2901',2901,'3123',3123]) {
+    const before = f.calls.length;
+    for(const kind of [1796,1797]) {
+      const data={...event.EventData,SourceCode:source,ParentId:kind===1797?parent:null,
+        MerchantTrns:kind===1797?null:event.EventData.MerchantTrns,StatusId:'F'};
+      const reply=await f.send({EventTypeId:kind, EventData:data},{hook:true,host:live.BILLING_ORIGIN});
+      assert.equal(reply.status,200);
+    }
+    assert.deepEqual(f.calls.slice(before), String(source)==='2901'?[]:[
+      ['settle',{transactionId:event.EventData.TransactionId,reference:event.EventData.MerchantTrns}],
+      ['reversal',parent]]);
+  }
+});
+
+test('Default refund routes by separate parent and exact long order code, never by MerchantTrns', async () => {
+  const f=fixture({env:{...live,VIVA_RENEWALS_ENABLED:'false'},context:{...published,ip:'20.54.89.16'}});
+  const parent=randomUUID();
+  const refund={EventTypeId:1797,EventData:{...event.EventData, SourceCode:'Default',ParentId:parent,
+    StatusId:'F',TransactionTypeId:7,MerchantTrns:null,Amount:-19.90}};
+  const raw=JSON.stringify(refund).replace('"'+confirmation.orderCode+'"', confirmation.orderCode);
+  assert.equal((await f.send(raw,{hook:true,host:live.BILLING_ORIGIN})).status,200);
+  assert.deepEqual(f.calls,[['reversal',parent,{defaultSource:true,orderCode:confirmation.orderCode}]]);
+});
+
+test('an invalid or self-referential reversal is rejected before a lookup',async()=>{
+  const f=fixture();
+  for(const parent of [undefined, 'not-an-id', event.EventData.TransactionId, event.EventData.TransactionId.toUpperCase()]){
+    const reply=await f.send({EventTypeId:1797,EventData:{...event.EventData, ParentId:parent}},{hook:true});
+    assert.equal(reply.status,400);
+  }
+  assert.deepEqual(f.calls,[]);
+});
+
+test('live payments require an explicit end to setup, even when the renewal flag is true', async () => {
+  for (const flag of [undefined, '', 'FALSE', ' true ', '1', 'true', 'false']) {
+    const env = { ...live, VIVA_RENEWALS_ENABLED: 'true', VIVA_WEBHOOK_SETUP: flag };
+    const f = fixture({ env, context: published });
+    const permitted = flag === 'false';
+    assert.equal(settings(env, published).renewals, permitted);
+    assert.equal((await f.send(checkout, { host: live.BILLING_ORIGIN })).status, permitted ? 200 : 503);
+    assert.equal(f.calls.length, permitted ? 1 : 0);
+  }
 });

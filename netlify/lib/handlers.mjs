@@ -91,10 +91,22 @@ export async function webhook(req, context, env = process.env, open = connect, g
       data.SourceCode == null || !['string', 'number'].includes(typeof data.SourceCode)) return respond({}, 403);
     // The same Viva business also collects for other sites. Acknowledge unrelated
     // events without touching Firestore or causing another day of retries.
-    if (String(data.SourceCode) !== config.provider.sourceCode) return respond({ received: true });
+    const source = String(data.SourceCode);
+    // Viva's reversal example uses "Default". Only a locally known parent
+    // can trigger verification. A different numbered source is never ours.
+    const defaultReversal = event === 1797 && source === 'Default' && isId(data.ParentId);
+    if (!defaultReversal && source !== config.provider.sourceCode) return respond({ received: true });
+    if (event === 1797 && (!isId(data.ParentId) || !isId(data.TransactionId) ||
+      data.ParentId.toLowerCase() === data.TransactionId.toLowerCase())) {
+      return respond({}, 400);
+    }
     const { billing } = await open(config);
     if (event === 1797) {
-      await billing.reversal(data.ParentId);
+      if (defaultReversal) {
+        await billing.reversal(data.ParentId, { defaultSource: true, orderCode: data.OrderCode });
+      } else {
+        await billing.reversal(data.ParentId);
+      }
     } else {
       // The reference is random and must exist locally before any Viva lookup.
       await billing.settle({ transactionId: data.TransactionId, reference: data.MerchantTrns });
