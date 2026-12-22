@@ -31,6 +31,25 @@ test('both apps display the server prices, require opt-in and keep demo grants o
   }
 });
 
+test('billing POST preserves the site origin without sharing the return path or query', async () => {
+  const user = { uid: 'subscriber', emailVerified: true, getIdToken: async () => 'synthetic-token' };
+  const post = new Function('auth', 'fetch', stripTypeScriptTypes(
+    logic.slice(logic.indexOf('function checkSession'), logic.indexOf('export async function billingRequest'))
+  ) + '\nreturn post;')({ currentUser: user }, async (url, options) => {
+    assert.equal(url, '/.netlify/functions/billing');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.mode, 'same-origin');
+    assert.equal(options.referrerPolicy, 'strict-origin');
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.cache, 'no-store');
+    return Response.json({ action: JSON.parse(options.body).action });
+  });
+  for (const action of ['status', 'checkout', 'confirm', 'cancel']) {
+    assert.deepEqual(await post(user, { action }), { action });
+  }
+});
+
 test('reject cross-environment and untrusted redirects and impossible access states', async () => {
   const good = 'https://demo.vivapayments.com/web/checkout?ref=1234567890123456';
   const data = { checkoutUrl: good, environment: 'demo' };

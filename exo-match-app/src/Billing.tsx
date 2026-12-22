@@ -44,7 +44,8 @@ async function post(user: User, body: Record<string, unknown>): Promise<Record<s
     const response = await fetch('/.netlify/functions/billing', {
       method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', redirect: 'error',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      referrerPolicy: 'no-referrer', body: JSON.stringify(body), signal: controller.signal,
+      // Preserve Origin for the server check and omit the Viva return path and query.
+      referrerPolicy: 'strict-origin', body: JSON.stringify(body), signal: controller.signal,
     });
     if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('unavailable');
     const data = await response.json();

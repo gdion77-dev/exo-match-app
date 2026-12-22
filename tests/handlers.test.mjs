@@ -102,6 +102,7 @@ test('invalid methods, content, origins, credentials or email verification canno
   for (const [options, status] of [
     [{ method: 'GET' }, 405], [{ headers: { 'content-type': 'text/plain' } }, 400],
     [{ host: 'https://other.example.org' }, 403], [{ headers: { origin: 'https://other.example.org' } }, 403],
+    [{ headers: { origin: 'null' } }, 403],
     [{ headers: { authorization: '' } }, 401], [{ headers: { authorization: 'Bearer rejected-token' } }, 401],
   ]) assert.equal((await f.send(checkout, options)).status, status);
   for (const input of ['{"customer-data"', [], 'null', { action: 'charge' }, { action: 'confirm' },
