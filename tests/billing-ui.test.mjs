@@ -68,8 +68,7 @@ for (const prefix of ['', 'exo-match-app/']) {
     const values = {
       auth: { currentUser: user }, accessRequest: {current: 0}, returnOwner: {current:null},
       returning: {current:new URL('https://preview.example.test/viva/success?s=1111111111111111&t=11111111-2222-3333-4444-555555555555')},
-      doc: () => ({}), db: {}, getDoc: async () => ({ data: () => ({}), exists: () => false }),
-      collection: () => ({}), query: () => ({}), where: () => ({}), getDocsFromServer: async () => ({empty:true}),
+      previousAccess: async () => ({ plan: null, review: false }),
       billingRequest: async (_, { action }) => {
         observed.push(action);
         if (observed.length === 1) throw new Error('pending');
@@ -91,6 +90,15 @@ for (const prefix of ['', 'exo-match-app/']) {
     await run(user);
     assert.equal(access, 'AUTHORIZED');
     assert.deepEqual(observed, ['confirm','status','confirm','status']);
+    values.previousAccess = async () => ({ plan: null, review: true });
+    values.billingRequest = async () => ({ environment: 'live', active: false, canCheckout: true });
+    const checkPrior = () => new Function(...Object.keys(values), stripTypeScriptTypes(logic) + '\nreturn checkUserAccess;')(...Object.values(values))(user);
+    await checkPrior();
+    assert.equal(access, 'PAYWALL');
+    assert.equal(status.canCheckout, false);
+    values.previousAccess = async () => ({ plan: 'PRO', review: false });
+    await checkPrior();
+    assert.equal(access, 'AUTHORIZED');
     await run({ ...user, emailVerified:false });
     assert.equal(access, 'UNVERIFIED_EMAIL');
   });
